@@ -64,7 +64,7 @@ export class Scheduler {
       try {
         for (;;) {
           if (this.closing) return;
-          const run = this.core.claimNext();
+          const run = this.core.claimNext(candidate => this.runtimes[candidate.provider]?.supports(candidate.role) === true);
           if (!run) return;
           await this.execute(run);
         }
@@ -76,6 +76,38 @@ export class Scheduler {
   }
 
   async idle() { await this.work; }
+
+  async restoreReviews(filter: { profileId?: string; taskId?: string } = {}) {
+    const { tasks, runs, artifacts, reviews } = this.core.snapshot();
+    for (const task of tasks) {
+      if (task.frozen || task.cancelRequested || ['completed', 'cancelled'].includes(task.status)) continue;
+      if (filter.taskId && task.id !== filter.taskId) continue;
+      if (filter.profileId && !task.reviewerIds.includes(filter.profileId)) continue;
+      const flow = runs.filter(run => run.taskId === task.id && run.flow === task.flow && run.ownerGeneration === task.ownerGeneration);
+      const writer = flow.find(run => run.role === 'implement' && run.status === 'succeeded');
+      if (!writer) continue;
+      const artifact = artifacts.find(item => item.id === task.artifactId && item.runId === writer.id);
+      if (!artifact) {
+        const current = this.core.getTask(task.id);
+        if (!filter.profileId && !this.isTaskBusy(task.id) && current.version === task.version) {
+          this.core.blockTask(task.id, '实现已结束，但没有已登记的成果。请核对原工作区，再确认是否返工。');
+        }
+        continue;
+      }
+      if (filter.profileId && (flow.some(run => run.role === 'review' && run.profileId === filter.profileId)
+          || reviews.some(review => review.artifactId === artifact.id && review.profileId === filter.profileId))) continue;
+      try {
+        const verified = await verifyArtifact(artifact.path, artifact.hash);
+        if (verified.runId !== writer.id || verified.baseCommit !== writer.context.project.baseCommit) throw new Error('快照与实现执行不匹配。');
+        this.core.enqueueMissingReviews(artifact, verified.snapshotPath);
+      } catch (error) {
+        const current = this.core.getTask(task.id);
+        if (current.artifactId === artifact.id && !current.frozen && !['completed', 'cancelled'].includes(current.status)) {
+          this.core.blockTask(task.id, `复核交接失败，请核对成果后确认返工。${error instanceof Error ? error.message : ''}`);
+        }
+      }
+    }
+  }
 
   private event(run: Run, type: string, text: string, extra: Record<string, unknown> = {}) {
     if (this.closed) return;
@@ -92,7 +124,8 @@ export class Scheduler {
       } else {
         const artifact = this.core.snapshot().artifacts.find(item => item.id === run.artifactId);
         if (!artifact) throw new Error('复核成果不存在。');
-        await verifyArtifact(artifact.path, artifact.hash);
+        const verified = await verifyArtifact(artifact.path, artifact.hash);
+        if (verified.snapshotPath !== run.workspacePath || verified.runId !== artifact.runId) throw new Error('复核工作区与已登记成果不匹配。');
       }
       // User may have requested stop while Git preparation was in progress.
       if (['stopping', 'stopped'].includes(this.core.getRun(run.id).status)) {
@@ -122,13 +155,11 @@ export class Scheduler {
       if (result.status !== 'succeeded') return;
       if (run.role === 'implement') {
         const captured = await (this.services.capture ?? captureArtifact)({ workspacePath: run.workspacePath, baseCommit: run.context.project.baseCommit, artifactRoot: join(this.dataDir, 'artifacts'), artifactId: randomUUID(), runId: run.id, summary: result.summary });
-        const artifact = this.core.addArtifact({ runId: run.id, path: captured.path, hash: captured.artifactHash, files: captured.manifest, summary: captured.summary, diff: await readFile(captured.diffPath, 'utf8'), baseCommit: captured.baseCommit });
-        const task = this.core.getTask(run.taskId);
-        if (!task.frozen && !task.cancelRequested) {
-          for (const profileId of task.reviewerIds) {
-            this.core.enqueueReview({ requestId: `review:${run.id}:${profileId}`, taskId: task.id, profileId, artifactId: artifact.id, workspacePath: captured.snapshotPath });
-          }
-        }
+        const verified = await verifyArtifact(captured.path, captured.artifactHash);
+        const diff = await readFile(verified.diffPath, 'utf8');
+        if (this.closed) return;
+        this.core.addArtifact({ runId: run.id, path: verified.path, hash: verified.artifactHash, files: verified.manifest,
+          summary: captured.summary, diff, baseCommit: verified.baseCommit }, verified.snapshotPath);
       } else {
         if (!result.review || !run.artifactId) throw new Error('复核执行没有返回有效意见。');
         this.core.addReview({ runId: run.id, artifactId: run.artifactId, ...result.review });

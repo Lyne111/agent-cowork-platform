@@ -139,8 +139,11 @@ export function TaskDetail({ state, task, busy, mutate, openAccept, openRework, 
   const unverifiedRuns = runs.filter((run) => run.status === 'unverified');
   const stoppingRuns = runs.filter((run) => run.status === 'stopping');
   const currentFlowRuns = runs.filter((run) => run.flow === task.flow);
-  const failedReviewRuns = currentFlowRuns.filter((run) => run.role === 'review' && (run.status === 'failed' || run.status === 'stopped') && !reviews.some((review) => review.artifactId === task.artifactId && review.profileId === run.profileId));
+  const failedReviewRuns = currentFlowRuns.filter((run) => run.role === 'review' && ['succeeded', 'failed', 'stopped'].includes(run.status) && !reviews.some((review) => review.artifactId === task.artifactId && review.profileId === run.profileId));
   const changesRequestedReviews = reviews.filter((review) => review.artifactId === task.artifactId && !review.skipped && review.verdict === 'changes_requested');
+  const pausedReviewers = task.reviewerIds.filter(id => !state.profiles.find(profile => profile.id === id)?.enabled
+    && !reviews.some(review => review.artifactId === task.artifactId && review.profileId === id));
+  const freezeMessage = task.freezeReason === 'error' && events.find(event => event.type === 'task.blocked')?.text;
   const blocked = startBlockReason(state, task);
   const hasActive = runs.some((run) => !['succeeded', 'failed', 'stopped'].includes(run.status));
   const canStart = task.status === 'pending' && !hasActive;
@@ -157,10 +160,11 @@ export function TaskDetail({ state, task, busy, mutate, openAccept, openRework, 
       </div>
       {canStart && !blocked && <p className="muted small-text detail-hint">计划已保存，点击「启动任务」后将按当前分工创建隔离工作区并开始执行。</p>}
       {canStart && blocked && <div className="callout warning">{blocked} <button className="text-button" onClick={toProjects}>查看项目与连接</button></div>}
-      {task.frozen && <div className="callout warning">{unverifiedRuns.length > 0 ? '存在待核实执行，后续派单已冻结。请先在下方“需要你处理”区域核对原执行状态；确认结束前，工作区占用将继续保留。' : '后续派单已冻结。确认执行结束前，工作区占用将继续保留。'}</div>}
+      {task.frozen && <div className="callout warning">{freezeMessage || (unverifiedRuns.length > 0 ? '存在待核实执行，后续派单已冻结。请先在下方“需要你处理”区域核对原执行状态；确认结束前，工作区占用将继续保留。' : '后续派单已冻结。确认执行结束前，工作区占用将继续保留。')}</div>}
       {stoppingRuns.length > 0 && !unverifiedRuns.length && <div className="callout warning">正在向原生工具请求停止当前执行；收到工具终态回执或人工核对前，不会发起新的派单。</div>}
-      {!hasActive && task.status === 'blocked' && !task.frozen && failedReviewRuns.length > 0 && <div className="callout warning">复核执行未成功完成（{failedReviewRuns.map((run) => state.profiles.find((profile) => profile.id === run.profileId)?.name || '复核者').join('、')}）。请前往「成果与复核」记录跳过决定以继续验收，或点击「确认返工」开启新一轮执行。 <button type="button" className="text-button" onClick={() => setTab('artifacts')}>前往成果与复核</button></div>}
-      {!hasActive && task.status === 'blocked' && !task.frozen && failedReviewRuns.length === 0 && <div className="callout warning">本轮实现执行未能成功交付成果。请查看「执行与上下文」中的失败原因与证据，确认后可点击「确认返工」调整要求或重新派单。 <button type="button" className="text-button" onClick={() => setTab('context')}>查看执行与上下文</button></div>}
+      {!hasActive && task.status === 'blocked' && !task.frozen && failedReviewRuns.length > 0 && <div className="callout warning">复核执行已结束但缺少意见（{failedReviewRuns.map((run) => state.profiles.find((profile) => profile.id === run.profileId)?.name || '复核者').join('、')}）。请前往「成果与复核」记录跳过决定以继续验收，或点击「确认返工」开启新一轮执行。 <button type="button" className="text-button" onClick={() => setTab('artifacts')}>前往成果与复核</button></div>}
+      {task.artifactId && !task.frozen && pausedReviewers.length > 0 && <div className="callout warning">指定的复核者已停用。可以重新启用角色继续复核，或在“成果与复核”中记录跳过原因。 <button className="text-button" onClick={toProjects}>查看角色</button></div>}
+      {!hasActive && task.status === 'blocked' && !task.frozen && pausedReviewers.length === 0 && failedReviewRuns.length === 0 && <div className="callout warning">本轮实现执行未能成功交付成果。请查看「执行与上下文」中的失败原因与证据，确认后可点击「确认返工」调整要求或重新派单。 <button type="button" className="text-button" onClick={() => setTab('context')}>查看执行与上下文</button></div>}
       {task.status === 'awaiting_acceptance' && changesRequestedReviews.length > 0 && <div className="callout warning">已有复核者给出“建议修改”意见。请先查看「成果与复核」中的具体反馈；若采纳修改意见请点击「确认返工」，若确认可接受仍可直接点击「验收当前成果」。 <button type="button" className="text-button" onClick={() => setTab('artifacts')}>查看复核意见</button></div>}
     </section>
     {attentionCount > 0 && <section className="panel"><div className="section-heading"><h3><Icon name="inbox" />需要你处理</h3><span className="count">{attentionCount}</span></div>

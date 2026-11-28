@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { join } from 'node:path';
 import type { Acceptance, Approval, Artifact, ArtifactFile, Command, ContextSnapshot, Event, Project, Provider, Question, Review, RoleProfile, RuleRevision, Run, RunEventInput, RunRole, RunStatus, Snapshot, Task } from '../../protocol/src/index.js';
 import { Store } from './store.js';
 import { assert, DomainError, hash, terminal, text, transitions } from './guards.js';
@@ -96,13 +97,14 @@ export class Core {
       return this.newRun(task,input.profileId,'review',text(input.workspacePath,'Review workspace'),artifact.id);
     });
   }
-  claimNext(): Run | null {
+  claimNext(available?: (run: Run) => boolean): Run | null {
     return this.store.transaction(()=>{
       if(this.store.setting('paused',false)) return null;
       for(const run of this.store.all<Run>('runs').filter(r=>r.status==='queued')) {
         const task=this.getTask(run.taskId); const profile=this.getProfile(run.profileId);
         if(task.frozen||task.cancelRequested||['completed','cancelled'].includes(task.status)||!profile.enabled) continue;
         if(run.flow!==task.flow||run.ownerGeneration!==task.ownerGeneration) continue;
+        if (available && !available(run)) continue;
         const claimed={...run,status:'sending' as const,updatedAt:now()};this.store.put('runs',claimed);
         this.commandStatus(run.id,'sending');this.log(task,'run.sending','system','Dispatch started.',run.id);return claimed;
       }
@@ -146,7 +148,7 @@ export class Core {
       this.bump(task,{frozen:true,freezeReason:'stop',cancelRequested:cancel||task.cancelRequested,status:'blocked'});
       for(const run of active) {
         this.expireRequests(run.id);
-        if(run.status==='queued') {this.store.put('runs',{...run,status:'stopped',evidence:'Cancelled before dispatch; no native operation was sent.',updatedAt:now()});this.commandStatus(run.id,'cancelled');}
+        if(run.status==='queued') this.stopQueuedRun(run);
         else if(run.status!=='unverified') this.store.put('runs',{...run,status:'stopping',updatedAt:now()});
       }
       this.log(task,cancel?'task.cancel_requested':'task.stop_requested','user','Future dispatch frozen; waiting for execution stop evidence.');this.refreshTask(taskId);
@@ -186,17 +188,40 @@ export class Core {
       this.refreshTask(task.id);return this.getRun(run.id);
     });
   }
-  addArtifact(input: { runId: string; path: string; hash: string; files: ArtifactFile[]; summary: string; diff: string; baseCommit: string }): Artifact {
+  addArtifact(input: { runId: string; path: string; hash: string; files: ArtifactFile[]; summary: string; diff: string; baseCommit: string }, snapshotPath = join(input.path, 'snapshot')): Artifact {
     return this.store.transaction(()=>{
       const run=this.getRun(input.runId); const task=this.getTask(run.taskId);
       assert(run.role==='implement'&&run.status==='succeeded','RUN_NOT_SUCCESSFUL','Only successful implementation runs can deliver an artifact.');
-      assert(run.flow===task.flow&&run.ownerGeneration===task.ownerGeneration&&!task.frozen,'STALE_RUN','Execution no longer owns this task.');
+      assert(run.flow===task.flow&&run.ownerGeneration===task.ownerGeneration&&!task.frozen&&!task.cancelRequested&&!['completed','cancelled'].includes(task.status),'STALE_RUN','Execution no longer owns this task.');
       assert(!this.store.all<Artifact>('artifacts').some(a=>a.runId===run.id),'ARTIFACT_EXISTS','Artifact is already saved for this execution.');
       assert(/^[a-f0-9]{64}$/i.test(input.hash)&&input.files.length>0,'INVALID_ARTIFACT','Artifact needs a SHA-256 hash and checked files.',400);
       assert(input.files.every(file=>typeof file.path==='string'&&!/^(?:[a-z]:|[\\/])/i.test(file.path)&&!file.path.split(/[\\/]/).includes('..')&&/^[a-f0-9]{64}$/i.test(file.sha256)&&Number.isSafeInteger(file.size)&&file.size>=0),'INVALID_ARTIFACT','Artifact files need relative paths, verified hashes and sizes.',400);
       assert(input.baseCommit===run.context.project.baseCommit,'INVALID_BASE','Artifact baseline differs from the execution snapshot.');
       const artifact:Artifact={...input,id:id(),taskId:task.id,projectId:task.projectId,version:this.store.all<Artifact>('artifacts').filter(a=>a.taskId===task.id).length+1,createdAt:now()};
-      this.store.put('artifacts',artifact);this.bump(task,{artifactId:artifact.id});this.log(task,'artifact.saved','tool',input.summary,run.id);this.refreshTask(task.id);return artifact;
+      this.store.put('artifacts', artifact);
+      this.bump(task, { artifactId: artifact.id });
+      this.log(task, 'artifact.saved', 'tool', input.summary, run.id);
+      this.enqueueMissingReviews(artifact, snapshotPath);
+      return artifact;
+    });
+  }
+  enqueueMissingReviews(artifact: Artifact, snapshotPath: string): void {
+    this.store.transaction(() => {
+      const task = this.getTask(artifact.taskId);
+      const writer = this.getRun(artifact.runId);
+      if (task.artifactId !== artifact.id || task.frozen || task.cancelRequested
+          || ['completed', 'cancelled'].includes(task.status) || writer.status !== 'succeeded'
+          || writer.flow !== task.flow || writer.ownerGeneration !== task.ownerGeneration) return;
+
+      const runs = this.taskRuns(task.id).filter(run => run.role === 'review' && run.flow === task.flow);
+      const reviews = this.store.all<Review>('reviews').filter(review => review.artifactId === artifact.id);
+      for (const profileId of task.reviewerIds) {
+        if (runs.some(run => run.profileId === profileId) || reviews.some(review => review.profileId === profileId)) continue;
+        if (!this.getProfile(profileId).enabled) continue;
+        this.enqueueReview({ requestId: `review:${writer.id}:${profileId}`, taskId: task.id, profileId,
+          artifactId: artifact.id, workspacePath: snapshotPath });
+      }
+      this.refreshTask(task.id);
     });
   }
   addReview(input: { runId: string; artifactId: string; verdict: Review['verdict']; text: string }): Review {
@@ -238,7 +263,16 @@ export class Core {
     });
   }
   blockTask(taskId:string,reason:string):Task {
-    return this.store.transaction(()=>{const task=this.getTask(taskId);assert(!['completed','cancelled'].includes(task.status),'TASK_CLOSED','Closed task cannot be blocked.');const updated=this.bump(task,{frozen:true,freezeReason:'error',status:'blocked'});this.log(updated,'task.blocked','system',text(reason,'Block reason'));return updated;});
+    return this.store.transaction(() => {
+      const task = this.getTask(taskId);
+      assert(!['completed','cancelled'].includes(task.status),'TASK_CLOSED','Closed task cannot be blocked.');
+      for (const run of this.taskRuns(taskId)) {
+        if (run.status === 'queued') this.stopQueuedRun(run);
+      }
+      const updated = this.bump(task, { frozen: true, freezeReason: 'error', status: 'blocked' });
+      this.log(updated, 'task.blocked', 'system', text(reason, 'Block reason'));
+      return updated;
+    });
   }
   comment(taskId:string,content:string,actor='user'):Event { this.user(actor);return this.store.transaction(()=>this.log(this.getTask(taskId),'task.comment','user',text(content,'Comment'))); }
   addApproval(input:{runId:string;nativeId:string;kind:string;prompt:string;options:string[]}):Approval {
@@ -314,6 +348,10 @@ export class Core {
       this.store.put('runs', { ...run, status: 'running', updatedAt: now() });
     }
   }
+  private stopQueuedRun(run: Run): void {
+    this.store.put('runs', { ...run, status: 'stopped', evidence: 'Cancelled before dispatch; no native operation was sent.', updatedAt: now() });
+    this.commandStatus(run.id, 'cancelled');
+  }
   private expireRequests(runId:string):void {
     for(const a of this.store.all<Approval>('approvals').filter(a=>a.runId===runId&&a.status==='pending'))this.store.put('approvals',{...a,status:'expired'});
     for(const q of this.store.all<Question>('questions').filter(q=>q.runId===runId&&q.status==='pending'))this.store.put('questions',{...q,status:'expired'});
@@ -331,8 +369,10 @@ export class Core {
       else {
         const reviews=this.store.all<Review>('reviews').filter(r=>r.artifactId===task.artifactId);
         const complete=task.reviewerIds.every(profileId=>reviews.some(r=>r.profileId===profileId));
-        const failedReview=runs.some(r=>r.role==='review'&&['failed','stopped'].includes(r.status)&&!reviews.some(review=>review.profileId===r.profileId&&review.skipped));
-        status=complete?'awaiting_acceptance':failedReview?'blocked':'running';
+        const failedReview=runs.some(r=>r.role==='review'&&terminal(r.status)&&!reviews.some(review=>review.profileId===r.profileId));
+        const pausedReviewer = task.reviewerIds.some(profileId =>
+          !reviews.some(review => review.profileId === profileId) && !this.getProfile(profileId).enabled);
+        status=complete?'awaiting_acceptance':failedReview || pausedReviewer?'blocked':'running';
       }
     }
     if(status!==task.status)this.bump(task,{status});
