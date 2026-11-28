@@ -1,4 +1,13 @@
-import { cloneElement, isValidElement, useEffect, useId, useRef, type ReactElement, type ReactNode } from 'react';
+import {
+  cloneElement,
+  isValidElement,
+  useEffect,
+  useId,
+  useRef,
+  useState,
+  type ReactElement,
+  type ReactNode,
+} from 'react';
 import type { RunStatus, TaskStatus } from '../../../packages/protocol/src/index.js';
 
 export const taskLabels: Record<TaskStatus, string> = {
@@ -59,6 +68,12 @@ export function time(value: string): string {
 }
 export function Icon({ name, size = 18 }: { name: string; size?: number }) {
   const paths: Record<string, ReactNode> = {
+    copy: (
+      <>
+        <rect x="9" y="9" width="12" height="12" rx="2" />
+        <path d="M5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1" />
+      </>
+    ),
     list: (
       <>
         <path d="M9 6h11M9 12h11M9 18h11" />
@@ -148,6 +163,59 @@ export function Status({ value, run = false }: { value: TaskStatus | RunStatus; 
     <span className={`status status-${value}`}>
       <span className="status-dot" />
       {run ? runLabels[value as RunStatus] : taskLabels[value as TaskStatus]}
+    </span>
+  );
+}
+
+/** Shortens a long path in the middle, keeping its root and as many trailing folders as fit. */
+export function shortenPath(path: string, max = 48): string {
+  if (path.length <= max) return path;
+  const sep = path.includes('\\') && !path.includes('/') ? '\\' : '/';
+  const parts = path.split(sep);
+  const absolute = parts[0] === '';
+  const head = absolute ? sep + (parts[1] ?? '') : parts[0];
+  const first = absolute ? 2 : 1;
+  if (parts.length - first < 2) return path;
+  let tail = parts[parts.length - 1];
+  for (let i = parts.length - 2; i >= first; i--) {
+    const next = parts[i] + sep + tail;
+    if (head.length + next.length + 3 > max) break;
+    tail = next;
+  }
+  return `${head}${sep}…${sep}${tail}`;
+}
+
+/** A path shown shortened, with the full path on hover and a copy button. If copying fails, the full path is shown for manual selection. */
+export function PathText({ path }: { path: string }) {
+  const [copy, setCopy] = useState<'idle' | 'copied' | 'failed'>('idle');
+  useEffect(() => {
+    if (copy !== 'copied') return;
+    const timer = setTimeout(() => setCopy('idle'), 1800);
+    return () => clearTimeout(timer);
+  }, [copy]);
+  async function copyPath() {
+    try {
+      await navigator.clipboard.writeText(path);
+      setCopy('copied');
+    } catch {
+      setCopy('failed');
+    }
+  }
+  return (
+    <span className={copy === 'failed' ? 'path-text expanded' : 'path-text'}>
+      <code title={path}>{copy === 'failed' ? path : shortenPath(path)}</code>
+      <button
+        type="button"
+        className="icon-button copy-button"
+        aria-label="复制完整路径"
+        title="复制完整路径"
+        onClick={() => void copyPath()}
+      >
+        <Icon name={copy === 'copied' ? 'check' : 'copy'} size={14} />
+      </button>
+      <span className="copy-status" role="status">
+        {copy === 'copied' ? '已复制' : copy === 'failed' ? '无法访问剪贴板，请手动选择路径' : ''}
+      </span>
     </span>
   );
 }

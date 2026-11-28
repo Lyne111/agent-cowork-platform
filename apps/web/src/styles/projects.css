@@ -110,10 +110,11 @@ details > summary {
   font-size: var(--fs-base);
   font-weight: 550;
 }
+.project-description .path-text {
+  display: flex;
+  margin-top: 4px;
+}
 .project-description code {
-  display: block;
-  margin-top: 6px;
-  overflow-wrap: anywhere;
   color: var(--text-muted);
   font-size: var(--fs-sm);
 }
@@ -132,6 +133,9 @@ details > summary {
   overflow-wrap: anywhere;
   color: var(--text-muted);
   font-size: var(--fs-sm);
+}
+.storage-note > span {
+  min-width: 0;
 }
 .storage-note code {
   font-size: var(--fs-xs);

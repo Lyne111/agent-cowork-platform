@@ -378,12 +378,12 @@
 .callout .text-button {
   font-size: inherit;
 }
+/* Bottom-right so it never covers the content being worked on. */
 .toast {
   position: fixed;
   z-index: 100;
-  bottom: 26px;
-  left: calc(50% + 121px);
-  transform: translateX(-50%);
+  right: 24px;
+  bottom: 24px;
   display: flex;
   align-items: center;
   gap: 9px;
@@ -540,4 +540,41 @@
 }
 .field > .inline-error {
   margin-top: 0;
+}
+
+/* Shortened path with a copy button (PathText). */
+.path-text {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  max-width: 100%;
+  vertical-align: middle;
+}
+.path-text code {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.path-text.expanded {
+  flex-wrap: wrap;
+}
+.path-text.expanded code {
+  overflow-wrap: anywhere;
+  white-space: normal;
+  user-select: all;
+}
+.copy-button {
+  flex-shrink: 0;
+  width: 26px;
+  height: 26px;
+}
+.copy-status {
+  color: var(--accent);
+  font-size: var(--fs-xs);
+  white-space: nowrap;
+}
+.copy-status:empty {
+  display: none;
 }

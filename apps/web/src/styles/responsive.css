@@ -50,9 +50,6 @@
   .panel {
     padding: 20px;
   }
-  .toast {
-    left: calc(50% + 106px);
-  }
 }
 @media (max-width: 960px) {
   .task-list-head,
@@ -121,9 +118,6 @@
   }
   .detail-aside .compact-meta.vertical dd {
     margin: 0;
-  }
-  .toast {
-    left: calc(50% + 39px);
   }
   .project-row > small {
     display: none;
@@ -393,7 +387,8 @@
     display: block;
   }
   .toast {
-    left: 50%;
+    right: 16px;
+    left: 16px;
     bottom: 80px;
     font-size: var(--fs-sm);
     min-width: 240px;

@@ -19,7 +19,7 @@
   /* Lines */
   --line: #e4e9e4;
   --line-strong: #c9d5c6;
-  --focus-ring: #7db6a8;
+  --focus-ring: #2f7a6b;
 
   /* Accent (brand teal) */
   --accent: #296d60;
@@ -59,4 +59,53 @@
   --shadow-faint: #1b493010;
   --shadow-soft: #28451a22;
   --shadow-strong: #1b301a30;
+}
+
+/* Dark theme: follows the operating system setting. Same contrast rule as the light theme. */
+@media (prefers-color-scheme: dark) {
+  :root {
+    --text: #e3ebe5;
+    --text-secondary: #c6d2c9;
+    --text-muted: #a9b8ad;
+    --text-subtle: #97a79b;
+    --on-accent: #0d1f1a;
+
+    --bg: #121816;
+    --surface: #1a211e;
+    --surface-alt: #1d2522;
+    --surface-sunken: #161d1a;
+    --surface-strong: #25302b;
+    --topbar-bg: rgba(18, 24, 22, 0.86);
+    --overlay: #000000a6;
+
+    --line: #2c3632;
+    --line-strong: #3e4a45;
+    --focus-ring: #74c7b2;
+
+    --accent: #74c7b2;
+    --accent-strong: #93d6c4;
+    --accent-soft: #1c3530;
+    --accent-line: #4f8f7d;
+    --accent-mark: #4f8c79;
+
+    --success: #93cf89;
+    --warning: #e2b46c;
+    --warning-soft: #2c2516;
+    --warning-line: #574828;
+    --warning-mark: #a6874a;
+    --danger: #f09a90;
+    --danger-soft: #311f1d;
+    --danger-line: #5c3431;
+    --info: #a5bdea;
+    --info-soft: #1b2433;
+    --info-line: #34425e;
+    --info-mark: #6a8ca0;
+    --purple: #c4b7ee;
+    --purple-soft: #252137;
+    --purple-mark: #7d70a6;
+
+    --shadow-faint: #00000033;
+    --shadow-soft: #00000059;
+    --shadow-strong: #00000080;
+  }
 }

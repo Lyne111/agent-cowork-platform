@@ -12,6 +12,7 @@ import {
   Icon,
   kindLabels,
   Modal,
+  PathText,
   providerLabels,
   roleLabels,
   scopeLabels,
@@ -175,7 +176,7 @@ function ProjectPage({
                 </span>
                 <div className="project-description">
                   <strong>{project.name}</strong>
-                  <code>{project.path}</code>
+                  <PathText path={project.path} />
                 </div>
                 <span className="pill mono">{project.baseCommit.slice(0, 8)}</span>
                 <small className="muted">{time(project.createdAt)}</small>
@@ -186,7 +187,8 @@ function ProjectPage({
         <div className="storage-note">
           <Icon name="shield" size={16} />
           <span>
-            工作台数据目录：<code>{state.dataDir}</code>
+            工作台数据目录：
+            <PathText path={state.dataDir} />
           </span>
         </div>
       </section>

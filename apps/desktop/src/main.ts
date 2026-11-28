@@ -1,4 +1,4 @@
-import { app, BrowserWindow, dialog, ipcMain, Menu, shell, type MenuItemConstructorOptions } from 'electron';
+import { app, BrowserWindow, dialog, ipcMain, Menu, nativeTheme, shell, type MenuItemConstructorOptions } from 'electron';
 import { existsSync } from 'node:fs';
 import { createServer, type AddressInfo } from 'node:net';
 import { dirname, join, resolve } from 'node:path';
@@ -169,7 +169,8 @@ function createMainWindow(): BrowserWindow {
     minWidth: 960,
     minHeight: 640,
     title: APP_TITLE,
-    backgroundColor: '#0f172a',
+    // Match the web UI's page background (light or dark, following the OS) so the window never flashes another colour.
+    backgroundColor: nativeTheme.shouldUseDarkColors ? '#121816' : '#f6f7f4',
     show: false,
     icon: windowIcon,
     webPreferences: {
