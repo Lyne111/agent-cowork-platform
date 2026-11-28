@@ -107,4 +107,10 @@ npm run desktop:dist
 - 真实 Codex、Antigravity、DeepSeek Harness 的目录限制、只读复核、审批、停止及恢复，必须在具体工具版本与系统上验证后才能接到派单入口。当前仅有安装与只读协议初始化诊断，不提供绕过验证的开关。
 - 不自动合并、推送或部署，不接管原有桌面聊天，不宣称实现模型费用硬封顶。
 
+## 贡献者
+
+- [Lyne111](https://github.com/Lyne111)：项目作者与维护者。
+- Antigravity（Google）：协助修订初始代码、修复一系列问题，并在审查通过后发布基于 Electron 的 Windows 版本（v0.2.0）。
+- Claude（Anthropic）：v0.2.0 之后的界面改进，包括如实显示派单状态、可读性与对比度、看板与列表视图、深色模式，以及前端代码整理。
+
 许可证：Apache-2.0。贡献约定见 [CONTRIBUTING.md](CONTRIBUTING.md)。
