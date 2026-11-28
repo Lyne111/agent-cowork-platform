@@ -1,0 +1,33 @@
+appId: "com.lyne111.agentcowork"
+productName: "Agent Cowork Platform"
+directories:
+  output: "release"
+asar: true
+files:
+  - "apps/desktop/dist/**/*"
+  - "apps/desktop/assets/**/*"
+  - "package.json"
+  - "!apps/web/src/**"
+  - "!apps/web/dist/**"
+  - "!apps/server/**"
+  - "!packages/**"
+  - "!tests/**"
+  - "!docs/**"
+  - "!artifacts/**"
+  - "!scripts/**"
+  - "!.local-data/**"
+  - "!release/**"
+extraResources:
+  - from: "apps/web/dist"
+    to: "web-dist"
+win:
+  target:
+    - "nsis"
+    - "dir"
+  icon: "apps/desktop/assets/icon.ico"
+nsis:
+  oneClick: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: "Agent Cowork Platform"

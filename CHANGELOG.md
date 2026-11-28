@@ -2,6 +2,16 @@
 
 本文档记录 Agent Cowork Platform 的公开版本变更与真实能力边界。
 
+## [Unreleased]
+
+### 新增与改进
+- **Electron 桌面客户端打包与引导**：新增桌面端运行与打包流程（`npm.cmd run desktop:dev`、`npm.cmd run desktop:dist`），支持通过 `scripts/create-desktop-shortcut.ps1` 生成桌面快捷方式；桌面端默认将数据持久化到 `%APPDATA%\Agent Cowork Platform\workbench-data`。
+- **前端桌面原生目录选择桥接**：新增 `apps/web/src/env.d.ts` 声明 `window.agentCoworkDesktop` Preload 契约；在 `ProjectForm` 检测到 `window.agentCoworkDesktop?.selectDirectory` 时展示“选择文件夹”按钮，支持回填路径（取消返回 `null` 保持原值、异常给出友好提示）并继续执行引号剥离逻辑；纯浏览器环境保持隐藏。
+- **源码打包排除规则更新 (`scripts/package.mjs`)**：排除 `release`、`apps/desktop/dist`、`*.exe`、`*.asar`、`*.blockmap`，确保源码交付 ZIP 干净且完整包含 `apps/web/dist/index.html`。
+
+### 能力边界
+- 桌面客户端不改变原生 CLI 派单门禁：Codex、Antigravity 与 DeepSeek Harness 的真实派单仍需逐项完成兼容性验证（`dispatchReady: false`）。
+
 ## [0.1.0] - 2026-11-28
 
 首个面向 Windows 与 Linux 本机运行的公开基础版本（本地多 AI 协作工作台核心 + CLI 安装/协议诊断版）。

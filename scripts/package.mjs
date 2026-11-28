@@ -40,7 +40,12 @@ const includeFiles = [
   'start.ps1',
   'install.cmd',
 ];
-const excludedDirs = new Set(['node_modules', '.git', '.local-data', '__pycache__', 'coverage', 'artifacts']);
+const excludedDirs = new Set(['node_modules', '.git', '.local-data', '__pycache__', 'coverage', 'artifacts', 'release']);
+const excludedRelDirs = new Set(['apps/desktop/dist']);
+
+function toPosixRelative(absPath) {
+  return relative(root, absPath).split('\\').join('/');
+}
 
 function isExcludedFile(name) {
   const lower = name.toLowerCase();
@@ -51,6 +56,9 @@ function isExcludedFile(name) {
     || lower.endsWith('.sqlite-wal')
     || lower.endsWith('.sqlite-shm')
     || lower.endsWith('.db')
+    || lower.endsWith('.exe')
+    || lower.endsWith('.asar')
+    || lower.endsWith('.blockmap')
   );
 }
 
@@ -59,8 +67,9 @@ function walkFiles(dir, collector) {
   for (const entry of entries) {
     if (entry.isSymbolicLink()) continue;
     const full = resolve(dir, entry.name);
+    const rel = toPosixRelative(full);
     if (entry.isDirectory()) {
-      if (excludedDirs.has(entry.name)) continue;
+      if (excludedDirs.has(entry.name) || excludedRelDirs.has(rel)) continue;
       walkFiles(full, collector);
     } else if (entry.isFile() && !isExcludedFile(entry.name)) {
       collector.push(full);
@@ -86,10 +95,6 @@ for (const dirName of includeRoots) {
     walkFiles(dirPath, list);
     for (const item of list) collected.add(item);
   }
-}
-
-function toPosixRelative(absPath) {
-  return relative(root, absPath).split('\\').join('/');
 }
 
 const sortedFiles = Array.from(collected)

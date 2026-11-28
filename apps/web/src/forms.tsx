@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from 'react';
+import { useId, useState, type FormEvent } from 'react';
 import type { RoleProfile, RuleRevision, Task } from '../../../packages/protocol/src/index.js';
 import { newRequestId, requestIdFor, type AppState } from './api.js';
 import { Field, kindLabels, providerLabels, roleLabels, scopeLabels } from './ui.js';
@@ -21,7 +21,32 @@ function stripWrappingQuotes(value: string, trimUnquoted = false): string {
 }
 
 export function ProjectForm({ busy, mutate, done }: Common) {
-  const [name, setName] = useState(''); const [path, setPath] = useState('');
+  const pathInputId = useId();
+  const [name, setName] = useState('');
+  const [path, setPath] = useState('');
+  const [pickingDir, setPickingDir] = useState(false);
+  const [dirError, setDirError] = useState('');
+  const canSelectDirectory = typeof window !== 'undefined' && typeof window.agentCoworkDesktop?.selectDirectory === 'function';
+
+  async function handleSelectDirectory() {
+    const desktopApi = window.agentCoworkDesktop;
+    if (!desktopApi?.selectDirectory) return;
+    setDirError('');
+    setPickingDir(true);
+    try {
+      const selected = await desktopApi.selectDirectory();
+      if (typeof selected === 'string') {
+        const normalized = stripWrappingQuotes(selected, true);
+        if (normalized) setPath(normalized);
+      }
+    } catch (error) {
+      const detail = error instanceof Error && error.message ? `：${error.message}` : '';
+      setDirError(`打开文件夹选择框失败，请手动输入路径${detail}`);
+    } finally {
+      setPickingDir(false);
+    }
+  }
+
   async function submit(event: FormEvent) {
     event.preventDefault();
     const normalizedPath = stripWrappingQuotes(path, true);
@@ -32,7 +57,37 @@ export function ProjectForm({ busy, mutate, done }: Common) {
   return <form onSubmit={submit}>
     <p className="form-intro">选择本地服务所在电脑上的 Git 仓库。工作台会检查目录和已提交的基准版本。</p>
     <Field label="项目名称"><input autoFocus value={name} onChange={(e) => setName(e.target.value)} required maxLength={120} placeholder="例如：客户管理系统" /></Field>
-    <Field label="仓库绝对路径" hint="请输入运行本地服务的电脑上的 Git 仓库绝对路径，例如 C:\Projects\my-project（粘贴时会自动去除首尾成对引号）。"><input value={path} onChange={(e) => setPath(stripWrappingQuotes(e.target.value))} onBlur={() => setPath((prev) => stripWrappingQuotes(prev, true))} required placeholder="C:\Projects\my-project" autoComplete="off" spellCheck={false} /></Field>
+    <div className="field">
+      <label htmlFor={pathInputId}>仓库绝对路径</label>
+      <div className="input-with-action">
+        <input
+          id={pathInputId}
+          aria-describedby={`${pathInputId}-hint`}
+          value={path}
+          onChange={(e) => {
+            setDirError('');
+            setPath(stripWrappingQuotes(e.target.value));
+          }}
+          onBlur={() => setPath((prev) => stripWrappingQuotes(prev, true))}
+          required
+          placeholder="C:\Projects\my-project"
+          autoComplete="off"
+          spellCheck={false}
+        />
+        {canSelectDirectory && (
+          <button
+            type="button"
+            className="button subtle"
+            disabled={busy || pickingDir}
+            onClick={() => void handleSelectDirectory()}
+          >
+            {pickingDir ? '选择中…' : '选择文件夹'}
+          </button>
+        )}
+      </div>
+      <small id={`${pathInputId}-hint`}>请输入运行本地服务的电脑上的 Git 仓库绝对路径，例如 C:\Projects\my-project（粘贴时会自动去除首尾成对引号）。</small>
+      {dirError && <div className="inline-error" role="alert">{dirError}</div>}
+    </div>
     <div className="callout">项目须已有 Git 提交。工作台会保留你的未提交修改；开始写任务前需要先处理这些修改。</div>
     {actions(busy, '检查并添加项目')}
   </form>;

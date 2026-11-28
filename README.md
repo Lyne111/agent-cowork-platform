@@ -33,6 +33,19 @@ powershell -ExecutionPolicy Bypass -File .\start.ps1
 
 服务默认监听 `http://127.0.0.1:3210`，在浏览器中打开启动日志打印的本机地址即可。`doctor` 会报告当前机器的工具安装、版本和未验证能力；缺少工具不妨碍创建和管理项目、角色、规则与任务。不要把密钥粘贴到任务或诊断日志中，沿用各工具的正常登录方式。
 
+## 桌面客户端（Electron）
+
+除浏览器访问外，仓库还提供基于 Electron 的 Windows 桌面客户端封装：
+
+- **开发联调**：运行 `npm.cmd run desktop:dev`，构建并启动桌面窗口与内嵌本地服务。
+- **构建桌面安装包与免安装版**：运行 `npm.cmd run desktop:dist`，构建产物输出到 `release/`（含免安装运行目录与 Windows 安装包，不纳入源码 ZIP）。
+- **创建桌面快捷方式**：构建完成后，可执行以下脚本在当前用户桌面生成快捷方式：
+  ```powershell
+  powershell -ExecutionPolicy Bypass -File .\scripts\create-desktop-shortcut.ps1
+  ```
+- **默认桌面数据目录**：桌面客户端默认将运行数据（SQLite、任务工作区、成果快照等）保存在 `%APPDATA%\Agent Cowork Platform\workbench-data`（可通过环境变量 `AGENT_COWORK_DATA_DIR` 覆盖）。在桌面窗口中添加项目时，可使用输入框旁的“选择文件夹”原生目录选择按钮。
+- **能力边界重申**：桌面客户端仅封装本地工作台运行环境与原生目录选择体验；**三家原生 CLI（Codex、Antigravity、DeepSeek Harness）的真实派单仍需完成兼容性验证**，当前 `dispatchReady` 保持 `false`，不提供绕过验证的开关。
+
 ## 文件放在哪里
 
 - 源代码、项目文档、启动脚本：自行选择的本地项目目录。
@@ -65,7 +78,7 @@ npm run package
 - `dev` 自动构建前端并监听文件变化，同时监听服务端代码；前端更新后刷新浏览器。
 - `npm test` 使用临时 SQLite 数据库、临时 Git 仓库与显式协议夹具，不调用付费模型。
 - `npm run test:browser` 自动探测本机 Chrome / Edge / Chromium（或通过 `CHROMIUM_PATH` 指定）执行真实浏览器端到端冒烟验证。
-- `npm run package` 使用零外部依赖的 `scripts/package.mjs`（无需 Python），生成 `artifacts/agent-cowork-platform-v0.1.0.zip` 与 `.zip.sha256` 及 `DELIVERY-MANIFEST.json`。Windows 可用以下方式校验压缩包哈希：
+- `npm run package` 使用零外部依赖的 `scripts/package.mjs`（无需 Python），生成 `artifacts/agent-cowork-platform-v0.1.0.zip` 与 `.zip.sha256` 及 `DELIVERY-MANIFEST.json`（自动排除 `release`、`apps/desktop/dist`、`*.exe`、`*.asar`、`*.blockmap` 等桌面构建产物，同时保留前端产物 `apps/web/dist/index.html`）。Windows 可用以下方式校验压缩包哈希：
   ```powershell
   (Get-FileHash .\artifacts\agent-cowork-platform-v0.1.0.zip -Algorithm SHA256).Hash
   ```

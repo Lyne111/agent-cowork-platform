@@ -4,6 +4,7 @@
   "private": true,
   "license": "Apache-2.0",
   "type": "module",
+  "main": "apps/desktop/dist/main.mjs",
   "engines": {
     "node": ">=24.22.1 <25"
   },
@@ -15,7 +16,11 @@
     "test": "node scripts/test.mjs",
     "test:browser": "tsx scripts/browser-smoke.ts",
     "doctor": "tsx scripts/doctor.ts",
-    "package": "node scripts/package.mjs"
+    "package": "node scripts/package.mjs",
+    "desktop:build": "node scripts/build-desktop.mjs",
+    "desktop:dev": "node scripts/build-desktop.mjs && electron apps/desktop/dist/main.mjs",
+    "desktop:pack": "node scripts/build-desktop.mjs && electron-builder --win dir --config electron-builder.yml",
+    "desktop:dist": "node scripts/build-desktop.mjs && electron-builder --win --config electron-builder.yml"
   },
   "dependencies": {
     "@fastify/static": "10.1.10",
@@ -27,6 +32,9 @@
     "@types/node": "24.10.1",
     "@types/react": "19.2.7",
     "@types/react-dom": "19.2.3",
+    "electron": "^45.5.0",
+    "electron-builder": "^26.18.0",
+    "esbuild": "^0.28.2",
     "playwright": "1.65.0",
     "tsx": "4.23.15",
     "typescript": "5.9.3",

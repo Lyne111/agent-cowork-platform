@@ -18,3 +18,8 @@
 .section-heading p,.connection-version,.connection-issue,.task-card>p,.profile-card>p,.field>small,.form-intro,.check-row small,.compact-meta,.timeline p,.task-brief>p,.acceptance-criteria p,.rule-card>small,.empty p{font-size:12px}
 .stat>div>span,.filter-tabs button,.toolbar-inputs select,.search-input input,.task-project,.task-footer,.task-update,.storage-note,.project-description code,.profile-card small,.board-footnote,.person-row small,.info-card p,.timeline time,.source-label,.tabs button,.comment-form small,.file-list small,.snapshot-rule small,.welcome-panel .eyebrow{font-size:11px}
 @media(max-width:640px){.page-heading p{font-size:11px}.task-card>p,.connection-issue,.profile-card>p,.rule-card>p,.timeline p,.task-brief>p,.acceptance-criteria p{font-size:12px}.project-description code,.storage-note,.storage-note code,.person-row small,.timeline time,.board-footnote,.comment-form small{font-size:10px}}
+.input-with-action{display:flex;align-items:stretch;gap:8px}
+.input-with-action>input:not([type=checkbox]){flex:1 1 auto;min-width:0;width:auto}
+.input-with-action>.button{flex-shrink:0;min-height:40px}
+.field>.inline-error{margin-top:0}
+@media(max-width:640px){.input-with-action{flex-wrap:wrap}.input-with-action>input:not([type=checkbox]){min-width:160px}.input-with-action>.button{width:100%}}
