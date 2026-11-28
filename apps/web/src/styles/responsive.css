@@ -157,6 +157,17 @@
   }
 }
 @media (max-width: 640px) {
+  .dispatch-notice {
+    flex-wrap: wrap;
+    align-items: flex-start;
+    gap: 6px 10px;
+  }
+  .dispatch-notice p {
+    flex-basis: calc(100% - 30px);
+  }
+  .dispatch-notice .text-button {
+    margin-left: 28px;
+  }
   .sidebar {
     position: fixed;
     inset: auto 0 0 0;

@@ -5,7 +5,18 @@ import { ProjectForm, ProfileForm, RuleForm, TaskForm, ReworkForm, type Mutate }
 import { AcceptanceForm, TaskDetail } from './TaskDetail.js';
 import { Board } from './Board.js';
 import type { ModalState, Page } from './types.js';
-import { downloadText, Empty, Icon, kindLabels, Modal, providerLabels, roleLabels, scopeLabels, time } from './ui.js';
+import {
+  DispatchNotice,
+  downloadText,
+  Empty,
+  Icon,
+  kindLabels,
+  Modal,
+  providerLabels,
+  roleLabels,
+  scopeLabels,
+  time,
+} from './ui.js';
 
 function currentPage(): Page {
   const hash = window.location.hash.slice(1);
@@ -225,6 +236,7 @@ function ProjectPage({
             <button
               className="button subtle small"
               disabled={!latestRules.length || busy}
+              title={latestRules.length ? '导出当前生效的规则' : '还没有可导出的规则'}
               onClick={() => void exportRules()}
             >
               <Icon name="download" size={15} />
@@ -377,6 +389,7 @@ export function App() {
     }
   }
   const task = page.view === 'task' ? state?.tasks.find((task) => task.id === page.taskId) : undefined;
+  const dispatchAvailable = !!state?.connections.some((connection) => connection.dispatchReady);
   const modalTitle =
     modal?.type === 'project'
       ? '添加本地项目'
@@ -495,9 +508,11 @@ export function App() {
             </div>
             {state && (
               <div className="dispatch-control">
-                <span className={state.paused ? 'paused-caption' : 'running-caption'}>
+                <span
+                  className={state.paused ? 'paused-caption' : dispatchAvailable ? 'running-caption' : 'off-caption'}
+                >
                   <span />
-                  {state.paused ? '派单已暂停' : '派单未暂停'}
+                  {state.paused ? '派单已暂停' : dispatchAvailable ? '派单未暂停' : '派单入口未启用'}
                 </span>
                 <button
                   className="button subtle small"
@@ -545,6 +560,9 @@ export function App() {
                 请求停止全部
               </button>
             </div>
+          )}
+          {state && !dispatchAvailable && page.view !== 'task' && (
+            <DispatchNotice onShowTools={page.view === 'board' ? () => go({ view: 'projects' }) : undefined} />
           )}
           {state && !online && !loading && (
             <div className="callout warning">实时更新暂不可用。页面保留最近记录，你可以刷新查看最新状态。</div>

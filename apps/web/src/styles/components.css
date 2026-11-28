@@ -284,6 +284,37 @@
     transform: rotate(360deg);
   }
 }
+/* Explains that no AI tool can be dispatched yet (v0.2.0 dispatch gate). */
+.dispatch-notice {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 16px;
+  margin-bottom: 22px;
+  border: 1px solid var(--info-line);
+  border-radius: 8px;
+  background: var(--info-soft);
+  color: var(--text-secondary);
+  font-size: var(--fs-md);
+  line-height: 1.7;
+}
+.dispatch-notice > svg {
+  flex-shrink: 0;
+  color: var(--info);
+}
+.dispatch-notice p {
+  flex: 1;
+  margin: 0;
+}
+.dispatch-notice strong {
+  margin-right: 4px;
+  color: var(--text);
+  font-weight: 600;
+}
+.dispatch-notice .text-button {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
 .alert {
   display: flex;
   align-items: center;

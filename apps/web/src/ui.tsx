@@ -146,6 +146,24 @@ export function Status({ value, run = false }: { value: TaskStatus | RunStatus; 
   );
 }
 
+/** Shown while no connected tool has passed dispatch verification, so the UI never implies agents will run. */
+export function DispatchNotice({ onShowTools }: { onShowTools?: () => void }) {
+  return (
+    <div className="dispatch-notice" role="note">
+      <Icon name="shield" size={18} />
+      <p>
+        <strong>AI 自动派单在此版本尚未启用。</strong>
+        你可以创建和整理任务，但不会有 AI 实际执行。
+      </p>
+      {onShowTools && (
+        <button className="text-button" onClick={onShowTools}>
+          查看工具状态 <Icon name="arrow" size={13} />
+        </button>
+      )}
+    </div>
+  );
+}
+
 export function Empty({ title, children, action }: { title: string; children: ReactNode; action?: ReactNode }) {
   return (
     <div className="empty">

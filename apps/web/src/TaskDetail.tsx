@@ -602,7 +602,12 @@ export function TaskDetail({
                 />
                 <div className="row-between">
                   <small className="muted">任务变更请通过明确的返工或派单操作确认。</small>
-                  <button type="submit" className="button small subtle" disabled={busy || !comment.trim()}>
+                  <button
+                    type="submit"
+                    className="button small subtle"
+                    disabled={busy || !comment.trim()}
+                    title={comment.trim() ? undefined : '先输入讨论内容'}
+                  >
                     记录讨论
                   </button>
                 </div>

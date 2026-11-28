@@ -247,6 +247,9 @@ main {
 .paused-caption {
   color: var(--warning);
 }
+.off-caption {
+  color: var(--info);
+}
 .dispatch-control > span > span {
   display: inline-block;
   width: 5px;
