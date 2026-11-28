@@ -115,6 +115,13 @@ try {
     await page.getByRole('dialog').waitFor({ state: 'hidden' });
   }
   assert.equal(server.core.snapshot().tasks.length, 2, 'Two separate user intentions may have identical content.');
+  // No tool is dispatch-ready, so the board must say so instead of implying agents will run.
+  await page.getByRole('note').filter({ hasText: 'AI 自动派单在此版本尚未启用' }).waitFor();
+  assert.equal(await page.locator('.stats-grid').count(), 0, 'Stat cards were replaced by status columns.');
+  assert.equal(await page.locator('.kanban-column').count(), 5, 'Board view shows one column per active status.');
+  await page.getByRole('button', { name: '列表', exact: true }).click();
+  assert.equal(await page.locator('.task-row').count(), 2, 'List view shows one row per task.');
+  await page.getByRole('button', { name: '看板', exact: true }).click();
   await page.locator('.task-card').first().click();
   assert(await page.getByRole('button', { name: '启动任务', exact: true }).isDisabled());
   await page.getByLabel('补充任务讨论', { exact: true }).fill('@实现者 这是一条讨论，不授权执行。');
