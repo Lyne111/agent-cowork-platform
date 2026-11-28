@@ -10,6 +10,8 @@
   },
   "scripts": {
     "typecheck": "tsc --noEmit",
+    "format": "prettier --write \"apps/web/src/**/*.{ts,tsx,css}\" apps/web/index.html apps/web/vite.config.ts",
+    "format:check": "prettier --check \"apps/web/src/**/*.{ts,tsx,css}\" apps/web/index.html apps/web/vite.config.ts",
     "build": "npm run typecheck && vite build --config apps/web/vite.config.ts",
     "start": "tsx apps/server/src/main.ts",
     "dev": "node scripts/dev.mjs",
@@ -37,6 +39,7 @@
     "electron-builder": "^26.18.0",
     "esbuild": "^0.28.2",
     "playwright": "1.65.0",
+    "prettier": "3.10.1",
     "tsx": "4.23.15",
     "typescript": "5.9.3",
     "vite": "8.3.7"

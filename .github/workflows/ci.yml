@@ -17,6 +17,7 @@ jobs:
           cache: npm
       - run: node scripts/check-prerequisites.mjs
       - run: npm ci
+      - run: npm run format:check
       - run: npm run build
       - run: npm test
       - run: npm run doctor -- --json

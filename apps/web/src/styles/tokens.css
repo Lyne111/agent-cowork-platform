@@ -1,0 +1,64 @@
+/* Design tokens. Components use these variables instead of literal colours, so a theme only has to redefine them here. */
+:root {
+  /* Text */
+  --text: #263838;
+  --text-secondary: #4f6754;
+  --text-muted: #6d7e66;
+  --text-subtle: #8a9a84;
+  --on-accent: #ffffff;
+
+  /* Surfaces */
+  --bg: #f6f7f4;
+  --surface: #ffffff;
+  --surface-alt: #fafcf7;
+  --surface-sunken: #f3f6ef;
+  --surface-strong: #ebf0e7;
+  --topbar-bg: rgba(251, 252, 249, 0.85);
+  --overlay: #20332c66;
+
+  /* Lines */
+  --line: #e4e9e4;
+  --line-strong: #c9d5c6;
+  --focus-ring: #7db6a8;
+
+  /* Accent (brand teal) */
+  --accent: #296d60;
+  --accent-strong: #215b51;
+  --accent-soft: #edf5ee;
+  --accent-line: #709b60;
+  --accent-mark: #80a688;
+
+  /* Status hues */
+  --success: #5f8f55;
+  --warning: #9b6b25;
+  --warning-soft: #faf3e5;
+  --warning-line: #eadebd;
+  --warning-mark: #c4a46f;
+  --danger: #ad4945;
+  --danger-soft: #fff3ef;
+  --danger-line: #eed8cc;
+  --info: #6e86b4;
+  --info-soft: #edf1f9;
+  --info-mark: #a5bdc3;
+  --purple: #9183b2;
+  --purple-soft: #f1eff9;
+  --purple-mark: #9d91b5;
+
+  /* Type scale */
+  --fs-2xs: 9px;
+  --fs-xs: 10px;
+  --fs-sm: 11px;
+  --fs-md: 12px;
+  --fs-base: 13px;
+  --fs-body: 14px;
+  --fs-lg: 16px;
+  --fs-xl: 18px;
+  --fs-2xl: 22px;
+  --fs-3xl: 26px;
+  --fs-4xl: 30px;
+
+  /* Shadows */
+  --shadow-faint: #1b493010;
+  --shadow-soft: #28451a22;
+  --shadow-strong: #1b301a30;
+}
