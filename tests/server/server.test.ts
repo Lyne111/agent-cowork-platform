@@ -209,6 +209,41 @@ test('a completed review missing its verdict stays available for manual resoluti
   } finally { await f.cleanup(); }
 });
 
+test('a live review with no verdict leaves other reviewers and manual resolution available', async () => {
+  const runtime: RuntimeAdapter = {
+    supports: () => true,
+    async submit(run, events) {
+      events.accepted();
+      if (run.profileId === 'antigravity-checker') {
+        return { status: 'succeeded', evidence: 'Finished the check.', review: { verdict: 'pass', text: 'Checked.' } };
+      }
+      return { status: 'succeeded', evidence: 'Native work finished.' };
+    },
+    async cancel() {},
+  };
+  const f = await fixture({ codex: runtime, antigravity: runtime, 'deepseek-harness': runtime });
+  try {
+    const project = (await f.post('/api/projects', { name: '复核事项', path: f.projectPath })).json();
+    const task = f.core.createTask({ requestId: 'manual', projectId: project.id, title: '复核资料', goal: '核对基线文件',
+      criteria: '两人复核', ownerId: 'codex-implementer', reviewerIds: ['harness-reviewer', 'antigravity-checker'] });
+    assert.equal((await f.post(`/api/tasks/${task.id}/start`, { requestId: 'start', version: task.version })).statusCode, 200);
+    await f.scheduler.idle();
+    const state = f.core.snapshot();
+    const blocked = f.core.getTask(task.id);
+    assert.equal(blocked.status, 'blocked');
+    assert.equal(blocked.frozen, false);
+    assert.equal(state.reviews.length, 1);
+    assert.equal(state.reviews[0].profileId, 'antigravity-checker');
+    assert.equal(state.runs.filter(run => run.status === 'succeeded').length, 3);
+    assert(state.events.some(event => event.type === 'review.missing_verdict'));
+    const skipped = await f.post(`/api/tasks/${task.id}/skip-review`, {
+      version: blocked.version, artifactId: blocked.artifactId, profileId: 'harness-reviewer', reason: '人工核对完成',
+    });
+    assert.equal(skipped.statusCode, 200);
+    assert.equal(f.core.getTask(task.id).status, 'awaiting_acceptance');
+  } finally { await f.cleanup(); }
+});
+
 test('global stop during artifact capture preserves the result and defers the new review until resume', async () => {
   const f = await fixture();
   let reviews = 0;

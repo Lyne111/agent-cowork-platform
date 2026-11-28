@@ -171,11 +171,14 @@ export class Scheduler {
       if (!['succeeded', 'failed', 'stopped'].includes(latest.status)) {
         this.event(run, submitted ? 'run.unverified' : 'run.prepare_failed', message, { status: submitted ? 'unverified' : 'failed', evidence: submitted ? undefined : 'Preparation failed before any native submission.' });
       } else {
-        // A completed native turn can still fail to produce an inspectable
-        // artifact. Keep its terminal evidence; never fabricate a second run.
         const currentTask = this.core.getTask(run.taskId);
         if (currentTask.flow === run.flow && currentTask.ownerGeneration === run.ownerGeneration && !['completed', 'cancelled'].includes(currentTask.status)) {
-          this.core.blockTask(run.taskId, `成果或复核记录保存失败：${message}`);
+          if (run.role === 'review' && latest.status === 'succeeded') {
+            // The verified artifact and other reviewers can still proceed.
+            this.event(run, 'review.missing_verdict', `复核已结束，未保存有效意见。${message}`);
+          } else if (!currentTask.frozen) {
+            this.core.blockTask(run.taskId, `成果保存失败：${message}`);
+          }
         }
       }
     } finally {
