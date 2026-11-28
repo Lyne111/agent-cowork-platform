@@ -23,9 +23,12 @@ extraResources:
 win:
   target:
     - "nsis"
+    - "zip"
     - "dir"
+  artifactName: "Agent-Cowork-Platform-${version}-win-${arch}-Portable.${ext}"
   icon: "apps/desktop/assets/icon.ico"
 nsis:
+  artifactName: "Agent-Cowork-Platform-${version}-win-${arch}-Setup.${ext}"
   oneClick: false
   allowToChangeInstallationDirectory: true
   createDesktopShortcut: true

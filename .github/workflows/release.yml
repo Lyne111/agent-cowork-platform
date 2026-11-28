@@ -23,11 +23,13 @@ jobs:
       - run: npm run build
       - run: npm test
       - run: npm run doctor -- --json
-      - run: npm run package
 
   publish:
     needs: verify
-    runs-on: ubuntu-latest
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -36,43 +38,75 @@ jobs:
           cache: npm
       - name: Verify tag matches package.json version
         run: |
-          node -e "
-            const fs = require('node:fs');
-            const pkg = JSON.parse(fs.readFileSync('package.json', 'utf8'));
-            const expected = 'v' + pkg.version;
-            if (process.env.GITHUB_REF_NAME !== expected) {
-              throw new Error('Tag ' + process.env.GITHUB_REF_NAME + ' does not match package.json version ' + expected);
-            }
-          "
+          $tag = $env:GITHUB_REF_NAME
+          $pkg = Get-Content -Raw -Encoding UTF8 package.json | ConvertFrom-Json
+          $expected = "v$($pkg.version)"
+          if ($tag -ne $expected) {
+            throw "Tag $tag does not match package.json version $expected"
+          }
       - run: node scripts/check-prerequisites.mjs
       - run: npm ci
-      - run: npm run build
-      - run: npm run doctor -- --json
-      - run: npm run package
+      - name: Build Windows Electron packages and SHA256SUMS
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+        run: npm run desktop:dist
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          TAG="${GITHUB_REF_NAME}"
-          VERSION="${TAG#v}"
-          ZIP="artifacts/agent-cowork-platform-v${VERSION}.zip"
-          SHA="${ZIP}.sha256"
-          cat > release-notes.md <<'EOF'
-          ## Agent Cowork Platform
+          $ErrorActionPreference = 'Stop'
+          $tag = $env:GITHUB_REF_NAME
+          $pkg = Get-Content -Raw -Encoding UTF8 package.json | ConvertFrom-Json
+          $version = $pkg.version
+          $setupExe = "release/Agent-Cowork-Platform-$version-win-x64-Setup.exe"
+          $portableZip = "release/Agent-Cowork-Platform-$version-win-x64-Portable.zip"
+          $sums = "release/SHA256SUMS.txt"
 
-          本机运行的多 AI 协作工作台（核心编排、工作区与成果版本控制、安全策略及 CLI 安装/协议诊断）。
+          foreach ($asset in @($setupExe, $portableZip, $sums)) {
+            if (-not (Test-Path -LiteralPath $asset)) {
+              throw "Missing release asset: $asset"
+            }
+          }
 
-          ### 验证产物
-          Windows PowerShell 校验压缩包 SHA-256：
+          $notesTemplate = @'
+          ## Agent Cowork Platform __TAG__ — Windows 桌面版
+
+          本机运行的多 AI 协作工作台（Windows Electron 桌面客户端 + 内嵌本地工作台服务，提供核心编排、工作区与成果版本控制、安全策略及 CLI 安装/协议诊断）。
+
+          ### 下载与使用（Windows x64）
+          - **安装版（推荐）**：下载 `Agent-Cowork-Platform-__VERSION__-win-x64-Setup.exe`，双击运行安装向导（支持自定义安装路径，自动创建桌面与开始菜单快捷方式）。
+          - **绿色免安装版**：下载 `Agent-Cowork-Platform-__VERSION__-win-x64-Portable.zip`，解压到本地磁盘目录后直接运行 `Agent Cowork Platform.exe`。
+          - **默认数据目录**：桌面客户端默认将运行数据保存在 `%APPDATA%\Agent Cowork Platform\workbench-data`（可通过环境变量 `AGENT_COWORK_DATA_DIR` 覆盖）。
+
+          ### SHA-256 校验
+          请在 PowerShell 中核对随附 `SHA256SUMS.txt` 与本地下载文件哈希是否一致：
           ```powershell
-          (Get-FileHash .\agent-cowork-platform-v0.1.0.zip -Algorithm SHA256).Hash
+          Get-Content .\SHA256SUMS.txt
+          Get-FileHash .\Agent-Cowork-Platform-__VERSION__-win-x64-Setup.exe -Algorithm SHA256
+          Get-FileHash .\Agent-Cowork-Platform-__VERSION__-win-x64-Portable.zip -Algorithm SHA256
           ```
-          请与随附 `.zip.sha256` 文件对比一致后再解压执行 `install.cmd`。
 
           ### 诚实边界声明
           - 当前发行版本未开启三家原生 CLI 生产派单（`dispatchReady` 保持 `false`），不将测试夹具或协议握手替代为真实任务验收。
           - 完整能力边界、Windows 环境要求与验证记录见仓库内 `README.md`、`CHANGELOG.md`、`docs/compatibility.md` 与 `docs/testing.md`。
-          EOF
-          gh release create "$TAG" "$ZIP" "$SHA" \
-            --title "Agent Cowork Platform $TAG" \
-            --notes-file release-notes.md
+          '@
+
+          $notes = $notesTemplate.Replace('__TAG__', $tag).Replace('__VERSION__', $version)
+          $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+          [System.IO.File]::WriteAllText((Join-Path $PWD 'release-notes.md'), $notes.Replace("`r`n", "`n"), $utf8NoBom)
+
+          $prevEap = $ErrorActionPreference
+          $ErrorActionPreference = 'Continue'
+          gh release view $tag *> $null
+          $releaseExists = ($LASTEXITCODE -eq 0)
+          $ErrorActionPreference = $prevEap
+
+          if ($releaseExists) {
+            gh release upload $tag $setupExe $portableZip $sums --clobber
+            if ($LASTEXITCODE -ne 0) { throw "gh release upload failed with exit code $LASTEXITCODE" }
+            gh release edit $tag --title "Agent Cowork Platform $tag — Windows 桌面版" --notes-file release-notes.md
+            if ($LASTEXITCODE -ne 0) { throw "gh release edit failed with exit code $LASTEXITCODE" }
+          } else {
+            gh release create $tag $setupExe $portableZip $sums --title "Agent Cowork Platform $tag — Windows 桌面版" --notes-file release-notes.md
+            if ($LASTEXITCODE -ne 0) { throw "gh release create failed with exit code $LASTEXITCODE" }
+          }

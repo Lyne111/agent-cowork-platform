@@ -1,7 +1,7 @@
 import { resolveExecutable } from './capabilities.js';
 import { JsonRpcFailure, StdioJsonRpcTransport } from './transport.js';
 
-const CLIENT_INFO = { name: 'agent-cowork-platform', title: 'Agent Cowork', version: '0.1.0' } as const;
+const CLIENT_INFO = { name: 'agent-cowork-platform', title: 'Agent Cowork', version: '0.2.0' } as const;
 
 export interface CodexHandshake {
   platformFamily: string;

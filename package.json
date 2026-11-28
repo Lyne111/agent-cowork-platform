@@ -1,6 +1,6 @@
 {
   "name": "agent-cowork-platform",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "license": "Apache-2.0",
   "type": "module",
@@ -20,7 +20,8 @@
     "desktop:build": "node scripts/build-desktop.mjs",
     "desktop:dev": "node scripts/build-desktop.mjs && electron apps/desktop/dist/main.mjs",
     "desktop:pack": "node scripts/build-desktop.mjs && electron-builder --win dir --config electron-builder.yml",
-    "desktop:dist": "node scripts/build-desktop.mjs && electron-builder --win --config electron-builder.yml"
+    "desktop:checksums": "node scripts/desktop-checksums.mjs",
+    "desktop:dist": "node scripts/build-desktop.mjs && electron-builder --win --config electron-builder.yml && npm run desktop:checksums"
   },
   "dependencies": {
     "@fastify/static": "10.1.10",
