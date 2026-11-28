@@ -79,6 +79,37 @@ test('stop freezes dispatch, retains locks until tool confirmation, and prevents
   f.core.requestStop(lateTask.id);f.finish(lateRun);assert.throws(()=>f.artifact(lateRun),{code:'STALE_RUN'});
 });
 
+test('global stop only freezes tasks with unfinished runs and reuses the same intent', t => {
+  const f = fixture(t);
+  const pending = f.task();
+  const completedRun = f.queue(f.task());
+  f.core.claimNext();
+  f.finish(completedRun);
+  f.artifact(completedRun);
+  const ready = f.core.getTask(completedRun.taskId);
+  assert.equal(ready.status, 'awaiting_acceptance');
+
+  const uncertain = f.queue(f.task());
+  f.core.claimNext();
+  f.restart();
+  const sending = f.queue(f.task());
+  assert.equal(f.core.claimNext()?.id, sending.id);
+  const queued = f.queue(f.task());
+
+  f.core.stopAll();
+  assert.equal(f.core.getRun(queued.id).status, 'stopped');
+  assert.equal(f.core.getRun(sending.id).status, 'stopping');
+  assert.equal(f.core.getRun(uncertain.id).status, 'unverified');
+  assert.equal(f.core.claimNext(), null);
+  const stopped = f.core.snapshot();
+  f.core.stopAll();
+  assert.deepEqual(f.core.snapshot(), stopped);
+  f.core.setPaused(false);
+  assert.deepEqual(f.core.getTask(pending.id), pending);
+  assert.deepEqual(f.core.getTask(ready.id), ready);
+  assert.equal(f.core.claimNext(), null);
+});
+
 test('cancel intent stays blocked until original execution ends; unsent runs cancel immediately',t=>{
   const f=fixture(t);const task=f.task();const run=f.queue(task);f.core.claimNext();f.core.requestStop(task.id,true);
   assert.equal(f.core.getTask(task.id).status,'blocked');f.core.confirmResult({runId:run.id,status:'stopped',evidence:'Confirmed process exit'});assert.equal(f.core.getTask(task.id).status,'cancelled');

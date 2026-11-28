@@ -288,10 +288,11 @@ test('stop returns persisted stopping intent even when native cancellation does 
   let accepted!: () => void; let complete!: () => void;
   const started = new Promise<void>(resolve => { accepted = resolve; });
   const done = new Promise<void>(resolve => { complete = resolve; });
+  let cancellations = 0;
   const runner: RuntimeAdapter = { supports: () => true, async submit(_run, events) {
     events.accepted('fixture-stop-session'); accepted(); await done;
     return { status: 'stopped', evidence: 'Fixture observed execution actually ended.' };
-  }, cancel: () => new Promise<void>(() => {}) };
+  }, cancel() { cancellations++; return new Promise<void>(() => {}); } };
   const f = await fixture({ codex: runner });
   try {
     const project = (await f.post('/api/projects', { name: '停止核对', path: f.projectPath })).json();
@@ -302,6 +303,12 @@ test('stop returns persisted stopping intent even when native cancellation does 
     assert.equal(response.statusCode, 200);
     assert.equal(f.core.snapshot().runs[0].status, 'stopping');
     assert.equal(f.core.getTask(task.id).frozen, true);
+    const draft = f.core.createTask({ requestId: 'draft', projectId: project.id, title: 'draft', goal: 'later', criteria: 'review', ownerId: 'codex-implementer' });
+    const again = await f.post('/api/control/stop-all', {});
+    assert.equal(again.statusCode, 200);
+    assert.deepEqual(again.json(), [response.json()]);
+    assert.equal(cancellations, 1);
+    assert.deepEqual(f.core.getTask(draft.id), draft);
     complete(); await f.scheduler.idle();
     assert.equal(f.core.snapshot().runs[0].status, 'stopped');
   } finally { complete(); await f.cleanup(); }

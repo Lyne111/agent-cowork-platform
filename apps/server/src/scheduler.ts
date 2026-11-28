@@ -33,6 +33,7 @@ export class Scheduler {
   private closing = false;
   private closed = false;
   private active = new Map<string, RuntimeAdapter>();
+  private cancellationSent = new Set<string>();
   private answers = new Map<string, WaitingAnswer>();
   private work: Promise<void> = Promise.resolve();
 
@@ -148,6 +149,7 @@ export class Scheduler {
       }
     } finally {
       this.active.delete(run.id);
+      this.cancellationSent.delete(run.id);
       for (const [id, waiting] of this.answers) {
         if (waiting.runId === run.id) { this.answers.delete(id); waiting.reject(new Error('执行已结束，问题不再有效。')); }
       }
@@ -162,28 +164,33 @@ export class Scheduler {
     waiting.resolve(answer);
   }
 
+  private cancelActive(run: Run) {
+    const runtime = this.active.get(run.id);
+    if (!runtime || this.cancellationSent.has(run.id)) return;
+    this.cancellationSent.add(run.id);
+    void Promise.resolve().then(() => runtime.cancel(run)).catch(() => {
+      this.event(run, 'run.cancel_unverified', '停止请求未获确认，仍保留工作区占用。', { status: 'unverified' });
+    });
+  }
+
   async stopTask(taskId: string, cancel = false) {
     const runs = this.core.requestStop(taskId, cancel);
-    for (const run of runs) {
-      if (!['stopping', 'unverified'].includes(run.status)) continue;
-      // Persist intent and return promptly. A stalled native cancellation
-      // request cannot hold the user's stop button open indefinitely.
-      void Promise.resolve().then(() => this.active.get(run.id)?.cancel(run)).catch(() => {
-        this.event(run, 'run.cancel_unverified', '停止请求未获确认，仍保留工作区占用。', { status: 'unverified' });
-      });
-    }
+    for (const run of runs) this.cancelActive(run);
     return runs;
   }
 
   async stopAll() {
-    this.core.setPaused(true);
-    const tasks = this.core.snapshot().tasks.filter(task => !['completed', 'cancelled'].includes(task.status));
-    return Promise.all(tasks.map(task => this.stopTask(task.id)));
+    const groups = this.core.requestStopAll();
+    for (const run of groups.flat()) this.cancelActive(run);
+    return groups;
   }
 
   async close() {
     this.closing = true;
-    for (const [runId, adapter] of this.active) void adapter.cancel(this.core.getRun(runId)).catch(() => undefined);
+    for (const runId of this.active.keys()) {
+      const run = this.core.getRun(runId);
+      if (!['succeeded', 'failed', 'stopped'].includes(run.status)) this.cancelActive(run);
+    }
     for (const waiting of this.answers.values()) waiting.reject(new Error('服务已退出，需要核对原执行。'));
     this.answers.clear();
     let timeout: ReturnType<typeof setTimeout> | undefined;

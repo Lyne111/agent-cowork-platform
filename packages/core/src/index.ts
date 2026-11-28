@@ -140,10 +140,13 @@ export class Core {
   requestStop(taskId: string, cancel=false): Run[] {
     return this.store.transaction(()=>{
       const task=this.getTask(taskId);assert(task.status!=='completed','TASK_COMPLETED','Completed task cannot be stopped.');
+      const active = this.taskRuns(taskId).filter(run => !terminal(run.status));
+      if (task.freezeReason === 'stop' && (!cancel || task.cancelRequested)
+          && active.every(run => run.status === 'stopping' || run.status === 'unverified')) return active;
       this.bump(task,{frozen:true,freezeReason:'stop',cancelRequested:cancel||task.cancelRequested,status:'blocked'});
-      for(const run of this.taskRuns(taskId).filter(r=>!terminal(r.status))) {
+      for(const run of active) {
         this.expireRequests(run.id);
-        if(run.status==='queued') {this.store.put('runs',{...run,status:'stopped',evidence:'Cancelled before dispatch; no native operation was sent.',updatedAt:now()});this.commandStatus(run.id,'cancelled');this.expireRequests(run.id);}
+        if(run.status==='queued') {this.store.put('runs',{...run,status:'stopped',evidence:'Cancelled before dispatch; no native operation was sent.',updatedAt:now()});this.commandStatus(run.id,'cancelled');}
         else if(run.status!=='unverified') this.store.put('runs',{...run,status:'stopping',updatedAt:now()});
       }
       this.log(task,cancel?'task.cancel_requested':'task.stop_requested','user','Future dispatch frozen; waiting for execution stop evidence.');this.refreshTask(taskId);
@@ -151,7 +154,15 @@ export class Core {
     });
   }
   setPaused(paused: boolean): boolean { assert(typeof paused==='boolean','INVALID_INPUT','paused must be boolean.',400);return this.store.transaction(()=>{this.store.setSetting('paused',paused);return paused;}); }
-  stopAll(): Run[] { return this.store.transaction(()=>{this.setPaused(true);return this.store.all<Task>('tasks').filter(t=>!['completed','cancelled'].includes(t.status)).flatMap(t=>this.requestStop(t.id));}); }
+  requestStopAll(): Run[][] {
+    return this.store.transaction(() => {
+      this.setPaused(true);
+      const active = this.store.all<Run>('runs').filter(run => !terminal(run.status));
+      const tasks = new Set(active.map(run => run.taskId));
+      return Array.from(tasks, taskId => this.requestStop(taskId));
+    });
+  }
+  stopAll(): Run[] { return this.requestStopAll().flat(); }
   recover(): number {
     return this.store.transaction(()=>{
       const affected=this.store.all<Run>('runs').filter(r=>!terminal(r.status)&&r.status!=='queued'&&r.status!=='unverified');
