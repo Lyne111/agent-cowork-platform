@@ -488,46 +488,51 @@ export function App() {
                   返回任务看板
                 </button>
               )}
-              <span className="eyebrow">
-                {page.view === 'projects'
-                  ? 'WORKSPACE & CONNECTIONS'
-                  : page.view === 'task'
-                    ? 'TASK WORKSPACE'
-                    : 'YOUR WORK, IN FOCUS'}
-              </span>
               <h1>
-                {page.view === 'projects' ? '项目与连接' : page.view === 'task' ? '任务详情' : '把工作有序推进。'}
+                {page.view === 'projects' ? '项目与连接' : page.view === 'task' ? '任务详情' : '任务看板'}
+                {page.view === 'board' && state && <span className="count">{state.tasks.length}</span>}
               </h1>
               <p>
                 {page.view === 'projects'
                   ? '连接执行工具，定义角色，沉淀可复用的工作方式。'
                   : page.view === 'task'
                     ? '跟踪这一次协作的目标、证据与决定。'
-                    : '清楚每个任务走到哪里，知道下一步该由谁处理。'}
+                    : '每一份工作都有负责人、执行记录和明确的验收条件。'}
               </p>
             </div>
             {state && (
-              <div className="dispatch-control">
-                <span
-                  className={state.paused ? 'paused-caption' : dispatchAvailable ? 'running-caption' : 'off-caption'}
-                >
-                  <span />
-                  {state.paused ? '派单已暂停' : dispatchAvailable ? '派单未暂停' : '派单入口未启用'}
-                </span>
-                <button
-                  className="button subtle small"
-                  disabled={busy}
-                  onClick={() =>
-                    void mutate(
-                      '/api/control/pause',
-                      { paused: !state.paused },
-                      state.paused ? '已恢复后续派单' : '后续派单已暂停，正在执行的任务会继续',
-                    )
-                  }
-                >
-                  <Icon name={state.paused ? 'play' : 'pause'} size={15} />
-                  {state.paused ? '恢复派单' : '暂停派单'}
-                </button>
+              <div className="heading-actions">
+                <div className="dispatch-control">
+                  <span
+                    className={state.paused ? 'paused-caption' : dispatchAvailable ? 'running-caption' : 'off-caption'}
+                  >
+                    <span />
+                    {state.paused ? '派单已暂停' : dispatchAvailable ? '派单未暂停' : '派单入口未启用'}
+                  </span>
+                  <button
+                    className="button subtle small"
+                    disabled={busy}
+                    onClick={() =>
+                      void mutate(
+                        '/api/control/pause',
+                        { paused: !state.paused },
+                        state.paused ? '已恢复后续派单' : '后续派单已暂停，正在执行的任务会继续',
+                      )
+                    }
+                  >
+                    <Icon name={state.paused ? 'play' : 'pause'} size={15} />
+                    {state.paused ? '恢复派单' : '暂停派单'}
+                  </button>
+                </div>
+                {page.view === 'board' && (
+                  <button
+                    className="button primary"
+                    onClick={() => open(state.projects.length ? { type: 'task' } : { type: 'project' })}
+                  >
+                    <Icon name="plus" size={17} />
+                    {state.projects.length ? '新建任务' : '添加项目'}
+                  </button>
+                )}
               </div>
             )}
           </div>

@@ -71,34 +71,16 @@ export function Board({
       })),
     ...state.tasks
       .filter((task) => task.status === 'awaiting_acceptance')
-      .map((task) => ({ id: task.id, taskId: task.id, title: '成果待验收', text: task.title, kind: 'acceptance' })),
+      .map((task) => ({
+        id: task.id,
+        taskId: task.id,
+        title: '成果待验收',
+        text: '成果已固定，等待你检查并验收。',
+        kind: 'acceptance',
+      })),
   ];
-  const counts = {
-    active: state.tasks.filter((task) => task.status === 'running').length,
-    pending: state.tasks.filter((task) => task.status === 'pending').length,
-    attention: inbox.length,
-    completed: state.tasks.filter((task) => task.status === 'completed').length,
-  };
   return (
     <div className="page-stack">
-      <div className="stats-grid">
-        {[
-          { title: '执行中的任务', value: counts.active, icon: 'activity', className: 'teal' },
-          { title: '待分配任务', value: counts.pending, icon: 'clock', className: 'gray' },
-          { title: '需要你处理', value: counts.attention, icon: 'inbox', className: 'amber' },
-          { title: '已验收完成', value: counts.completed, icon: 'check', className: 'gray' },
-        ].map((item) => (
-          <div className="stat" key={item.title}>
-            <span className={`stat-icon ${item.className}`}>
-              <Icon name={item.icon} size={20} />
-            </span>
-            <div>
-              <span>{item.title}</span>
-              <strong>{item.value.toString().padStart(2, '0')}</strong>
-            </div>
-          </div>
-        ))}
-      </div>
       {inbox.length > 0 && (
         <section className="panel inbox-panel">
           <div className="section-heading">
@@ -130,21 +112,6 @@ export function Board({
         </section>
       )}
       <section className="tasks-section">
-        <div className="section-heading">
-          <div>
-            <h2>
-              任务看板 <span className="count">{state.tasks.length}</span>
-            </h2>
-            <p>每一份工作都有负责人、执行记录和明确的验收条件。</p>
-          </div>
-          <button
-            className="button primary"
-            onClick={() => open(state.projects.length ? { type: 'task' } : { type: 'project' })}
-          >
-            <Icon name="plus" size={17} />
-            {state.projects.length ? '新建任务' : '添加项目'}
-          </button>
-        </div>
         <div className="board-toolbar">
           <div className="filter-tabs" aria-label="任务状态筛选">
             <button className={filter === 'all' ? 'selected' : ''} onClick={() => setFilter('all')}>

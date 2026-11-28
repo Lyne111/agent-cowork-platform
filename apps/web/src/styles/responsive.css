@@ -4,13 +4,7 @@
     padding-top: 43px;
   }
   .page-heading {
-    margin-bottom: 38px;
-  }
-  .stats-grid {
-    gap: 22px;
-  }
-  .stat {
-    padding: 25px 24px;
+    margin-bottom: 28px;
   }
   .welcome-panel {
     min-height: 410px;
@@ -45,17 +39,6 @@
   }
   main {
     padding: 29px 28px 40px;
-  }
-  .stat {
-    padding: 18px 14px;
-    gap: 10px;
-  }
-  .stat-icon {
-    width: 34px;
-    height: 36px;
-  }
-  .stat strong {
-    font-size: var(--fs-3xl);
   }
   .dispatch-control > span {
     display: none;
@@ -113,18 +96,6 @@
   }
   main {
     padding: 28px 25px 35px;
-  }
-  .stats-grid {
-    gap: 12px;
-  }
-  .stat {
-    padding: 17px 12px;
-  }
-  .stat-icon {
-    display: none;
-  }
-  .page-heading h1 {
-    font-size: var(--fs-3xl);
   }
   .page-heading p {
     font-size: var(--fs-sm);
@@ -226,16 +197,22 @@
     margin-bottom: 25px;
   }
   .page-heading h1 {
-    font-size: var(--fs-3xl);
-    letter-spacing: -0.7px;
-  }
-  .page-heading .eyebrow {
-    font-size: var(--fs-xs);
-    letter-spacing: 1.5px;
+    font-size: var(--fs-2xl);
+    letter-spacing: -0.5px;
   }
   .page-heading p {
     max-width: 235px;
     line-height: 1.9;
+    font-size: var(--fs-sm);
+  }
+  .heading-actions {
+    flex-direction: column;
+    align-items: flex-end;
+    gap: 8px;
+  }
+  .heading-actions > .button {
+    min-height: 34px;
+    padding: 7px 12px;
     font-size: var(--fs-sm);
   }
   .dispatch-control .button {
@@ -245,20 +222,6 @@
   }
   .dispatch-control .button svg {
     width: 12px;
-  }
-  .stats-grid {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 11px;
-  }
-  .stat {
-    padding: 16px;
-    gap: 12px;
-  }
-  .stat-icon {
-    display: flex;
-  }
-  .stat strong {
-    font-size: var(--fs-3xl);
   }
   .page-stack {
     gap: 24px;

@@ -218,12 +218,21 @@ main {
   justify-content: space-between;
   align-items: center;
   gap: 24px;
-  margin-bottom: 31px;
+  margin-bottom: 24px;
 }
-.page-heading .eyebrow {
-  margin-bottom: 9px;
-  font-size: var(--fs-xs);
-  letter-spacing: 1.9px;
+.page-heading h1 {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: var(--fs-3xl);
+  letter-spacing: -0.6px;
+}
+.heading-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 12px;
 }
 .page-heading p {
   font-size: var(--fs-base);
