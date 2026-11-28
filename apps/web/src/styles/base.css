@@ -12,7 +12,7 @@
   font-synthesis: none;
   text-rendering: optimizeLegibility;
   -webkit-font-smoothing: antialiased;
-  font-size: var(--fs-body);
+  font-size: var(--fs-base);
   font-weight: 400;
 }
 * {
@@ -43,7 +43,7 @@ button {
 }
 button:disabled {
   cursor: not-allowed;
-  opacity: 0.48;
+  opacity: 0.55;
 }
 button:focus-visible,
 a:focus-visible,
@@ -81,7 +81,7 @@ h3 {
   font-weight: 650;
 }
 h4 {
-  font-size: var(--fs-body);
+  font-size: var(--fs-base);
   font-weight: 600;
 }
 p {

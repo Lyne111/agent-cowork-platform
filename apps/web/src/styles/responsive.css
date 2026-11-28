@@ -35,7 +35,7 @@
     font-size: var(--fs-xs);
   }
   .brand small {
-    font-size: var(--fs-2xs);
+    font-size: var(--fs-xs);
   }
   .main-shell {
     margin-left: 212px;
@@ -230,7 +230,7 @@
     letter-spacing: -0.7px;
   }
   .page-heading .eyebrow {
-    font-size: var(--fs-2xs);
+    font-size: var(--fs-xs);
     letter-spacing: 1.5px;
   }
   .page-heading p {
@@ -288,7 +288,7 @@
     padding: 6px 7px;
   }
   .filter-tabs button small {
-    font-size: var(--fs-2xs);
+    font-size: var(--fs-xs);
   }
   .toolbar-inputs {
     width: 100%;
@@ -322,7 +322,7 @@
   .board-footnote {
     line-height: 1.9;
     align-items: flex-start;
-    font-size: var(--fs-xs);
+    font-size: var(--fs-sm);
   }
   .board-footnote svg {
     margin-top: 3px;
@@ -338,30 +338,30 @@
     font-size: var(--fs-lg);
   }
   .connection-card .connection-issue {
-    font-size: var(--fs-md);
+    font-size: var(--fs-base);
   }
   .profile-card > p {
     min-height: 0;
-    font-size: var(--fs-md);
+    font-size: var(--fs-base);
   }
   .project-row {
     gap: 10px;
   }
   .project-description strong {
-    font-size: var(--fs-md);
+    font-size: var(--fs-base);
   }
   .project-icon {
     width: 31px;
     height: 33px;
   }
   .project-row > .pill {
-    font-size: var(--fs-2xs);
+    font-size: var(--fs-xs);
     padding: 4px;
   }
   .storage-note {
     align-items: flex-start;
     line-height: 1.8;
-    font-size: var(--fs-xs);
+    font-size: var(--fs-sm);
   }
   .storage-note svg {
     margin-top: 3px;
@@ -376,11 +376,11 @@
     gap: 7px;
   }
   .panel .button-row .button {
-    font-size: var(--fs-2xs);
+    font-size: var(--fs-xs);
     padding: 6px 9px;
   }
   .rule-card > p {
-    font-size: var(--fs-md);
+    font-size: var(--fs-base);
   }
   .rule-card > small {
     line-height: 1.8;
@@ -440,7 +440,7 @@
     font-size: var(--fs-2xl);
   }
   .task-brief > .row-between .eyebrow {
-    font-size: var(--fs-2xs);
+    font-size: var(--fs-xs);
   }
   .detail-actions {
     gap: 8px;
@@ -458,7 +458,7 @@
   .comment-form small {
     max-width: 195px;
     line-height: 1.8;
-    font-size: var(--fs-xs);
+    font-size: var(--fs-sm);
   }
   .artifact-card,
   .run-card,
@@ -485,25 +485,25 @@
     gap: 7px;
   }
   .task-card > p {
-    font-size: var(--fs-md);
+    font-size: var(--fs-base);
   }
   .connection-issue {
-    font-size: var(--fs-md);
+    font-size: var(--fs-base);
   }
   .timeline p {
-    font-size: var(--fs-md);
+    font-size: var(--fs-base);
   }
   .task-brief > p {
-    font-size: var(--fs-md);
+    font-size: var(--fs-base);
   }
   .acceptance-criteria p {
-    font-size: var(--fs-md);
+    font-size: var(--fs-base);
   }
   .project-description code {
     font-size: var(--fs-xs);
   }
   .person-row small {
-    font-size: var(--fs-xs);
+    font-size: var(--fs-sm);
   }
   .timeline time {
     font-size: var(--fs-xs);

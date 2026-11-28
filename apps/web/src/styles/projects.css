@@ -37,14 +37,14 @@
 .connection-version {
   margin-top: 6px;
   color: var(--text-muted);
-  font-size: var(--fs-md);
+  font-size: var(--fs-base);
 }
 .connection-issue {
   line-height: 1.8;
   margin-top: 12px;
   overflow-wrap: anywhere;
   color: var(--text-muted);
-  font-size: var(--fs-md);
+  font-size: var(--fs-base);
 }
 .connection-card details {
   margin-top: 13px;
@@ -58,7 +58,7 @@ details > summary {
   cursor: pointer;
 }
 .capability-list {
-  font-size: var(--fs-xs);
+  font-size: var(--fs-sm);
   margin: 13px 0;
 }
 .capability-list > div {
@@ -75,7 +75,7 @@ details > summary {
   color: var(--text-muted);
 }
 .diagnostic-list {
-  font-size: var(--fs-xs);
+  font-size: var(--fs-sm);
   line-height: 1.9;
   padding-left: 16px;
   color: var(--text-muted);
@@ -118,7 +118,7 @@ details > summary {
   font-size: var(--fs-sm);
 }
 .project-row > small {
-  font-size: var(--fs-2xs);
+  font-size: var(--fs-xs);
   white-space: nowrap;
   color: var(--text-muted);
 }
@@ -175,7 +175,7 @@ details > summary {
   overflow: hidden;
   min-height: 57px;
   color: var(--text-muted);
-  font-size: var(--fs-md);
+  font-size: var(--fs-base);
 }
 .profile-card > .row-between:last-child {
   margin-top: 15px;
@@ -198,11 +198,11 @@ details > summary {
   padding-bottom: 0;
 }
 .rule-card > p {
-  font-size: var(--fs-md);
+  font-size: var(--fs-base);
   margin: 13px 0 10px;
   color: var(--text-muted);
 }
 .rule-card > small {
   color: var(--text-muted);
-  font-size: var(--fs-md);
+  font-size: var(--fs-base);
 }

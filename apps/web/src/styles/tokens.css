@@ -1,10 +1,10 @@
 /* Design tokens. Components use these variables instead of literal colours, so a theme only has to redefine them here. */
 :root {
-  /* Text */
+  /* Text. Every text colour reaches at least 4.5:1 on --bg, --surface, --surface-sunken and --surface-strong. */
   --text: #263838;
-  --text-secondary: #4f6754;
-  --text-muted: #6d7e66;
-  --text-subtle: #8a9a84;
+  --text-secondary: #455c4a;
+  --text-muted: #56695a;
+  --text-subtle: #5d6f60;
   --on-accent: #ffffff;
 
   /* Surfaces */
@@ -29,29 +29,26 @@
   --accent-mark: #80a688;
 
   /* Status hues */
-  --success: #5f8f55;
-  --warning: #9b6b25;
+  --success: #46723d;
+  --warning: #85591a;
   --warning-soft: #faf3e5;
   --warning-line: #eadebd;
   --warning-mark: #c4a46f;
-  --danger: #ad4945;
+  --danger: #a2403c;
   --danger-soft: #fff3ef;
   --danger-line: #eed8cc;
-  --info: #6e86b4;
+  --info: #4a6596;
   --info-soft: #edf1f9;
   --info-line: #d5deef;
   --info-mark: #a5bdc3;
-  --purple: #9183b2;
+  --purple: #6a5a96;
   --purple-soft: #f1eff9;
   --purple-mark: #9d91b5;
 
-  /* Type scale */
-  --fs-2xs: 9px;
-  --fs-xs: 10px;
-  --fs-sm: 11px;
-  --fs-md: 12px;
-  --fs-base: 13px;
-  --fs-body: 14px;
+  /* Type scale. 12px is only for badges, counts and timestamps; running text is 13px or larger. */
+  --fs-xs: 12px;
+  --fs-sm: 13px;
+  --fs-base: 14px;
   --fs-lg: 16px;
   --fs-xl: 18px;
   --fs-2xl: 22px;

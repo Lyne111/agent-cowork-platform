@@ -17,7 +17,7 @@
 }
 .task-brief > p {
   color: var(--text-muted);
-  font-size: var(--fs-md);
+  font-size: var(--fs-base);
 }
 .acceptance-criteria {
   background: var(--surface-sunken);
@@ -34,7 +34,7 @@
 .acceptance-criteria p {
   margin-top: 10px;
   color: var(--text-muted);
-  font-size: var(--fs-md);
+  font-size: var(--fs-base);
 }
 .detail-actions {
   display: flex;
@@ -63,7 +63,7 @@
   margin: 17px 0;
 }
 .person-row strong {
-  font-size: var(--fs-md);
+  font-size: var(--fs-base);
   font-weight: 550;
   color: var(--text-muted);
 }
@@ -80,7 +80,7 @@
   row-gap: 10px;
   line-height: 1.6;
   margin: 16px 0;
-  font-size: var(--fs-md);
+  font-size: var(--fs-base);
 }
 .compact-meta dt {
   color: var(--text-muted);
@@ -96,7 +96,7 @@
 }
 .compact-meta.vertical dd {
   margin-bottom: 8px;
-  font-size: var(--fs-md);
+  font-size: var(--fs-base);
 }
 .compact-meta.vertical dt {
   font-size: var(--fs-xs);
@@ -109,7 +109,7 @@
   border-radius: 9px;
 }
 .info-card h4 {
-  font-size: var(--fs-md);
+  font-size: var(--fs-base);
   margin: 13px 0 10px;
   color: var(--success);
 }
@@ -146,7 +146,7 @@
 }
 .tabs button > span {
   background: var(--surface-strong);
-  font-size: var(--fs-2xs);
+  font-size: var(--fs-xs);
   padding: 1px 5px;
   border-radius: 4px;
   color: var(--text-subtle);
@@ -155,7 +155,7 @@
   padding: 22px;
 }
 .comment-form textarea {
-  font-size: var(--fs-md);
+  font-size: var(--fs-base);
   background: var(--surface);
   min-height: 90px;
 }
@@ -238,7 +238,7 @@
   margin-top: 9px;
   line-height: 1.9;
   color: var(--text-muted);
-  font-size: var(--fs-md);
+  font-size: var(--fs-base);
 }
 .decision-card {
   padding: 17px;
@@ -248,14 +248,14 @@
   margin-top: 15px;
 }
 .decision-card > p {
-  font-size: var(--fs-md);
+  font-size: var(--fs-base);
   color: var(--warning);
   margin: 12px 0;
 }
 .decision-card > small {
   display: block;
   margin-top: 13px;
-  font-size: var(--fs-xs);
+  font-size: var(--fs-sm);
 }
 .decision-card .eyebrow {
   letter-spacing: 0.3px;
@@ -279,7 +279,7 @@
 }
 .artifact-card > p,
 .review-card > p {
-  font-size: var(--fs-md);
+  font-size: var(--fs-base);
   color: var(--text-subtle);
   margin-top: 13px;
 }
@@ -290,7 +290,7 @@
   margin: 14px 0;
 }
 .artifact-actions > .muted {
-  font-size: var(--fs-xs);
+  font-size: var(--fs-sm);
 }
 .code-preview {
   font-family: Consolas, monospace;
@@ -326,24 +326,24 @@
   font-size: var(--fs-sm);
 }
 .reviews h3 {
-  font-size: var(--fs-body);
+  font-size: var(--fs-base);
   margin: 27px 0 17px;
 }
 .review-card strong {
-  font-size: var(--fs-md);
+  font-size: var(--fs-base);
   color: var(--success);
 }
 .review-card > small {
   display: block;
   margin-top: 9px;
-  font-size: var(--fs-2xs);
+  font-size: var(--fs-xs);
 }
 .run-card > p {
   font-size: var(--fs-sm);
   margin-top: 11px;
 }
 .run-card > .row-between > strong {
-  font-size: var(--fs-md);
+  font-size: var(--fs-base);
   color: var(--success);
 }
 .run-card details {

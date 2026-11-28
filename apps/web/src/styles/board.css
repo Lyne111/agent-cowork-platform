@@ -76,7 +76,7 @@
   box-shadow: 0 1px 2px var(--shadow-faint);
 }
 .filter-tabs button small {
-  font-size: var(--fs-2xs);
+  font-size: var(--fs-xs);
   color: var(--text-muted);
 }
 .toolbar-inputs {
@@ -181,7 +181,7 @@
   font-weight: 550;
 }
 .welcome-panel p {
-  font-size: var(--fs-md);
+  font-size: var(--fs-base);
   margin-top: 12px;
   line-height: 1.95;
   color: var(--text-muted);
@@ -191,7 +191,7 @@
 }
 .welcome-panel > .text-button {
   margin-top: 13px;
-  font-size: var(--fs-xs);
+  font-size: var(--fs-sm);
   color: var(--text-muted);
 }
 .board-footnote {
@@ -244,7 +244,7 @@
   overflow: hidden;
   min-height: 40px;
   color: var(--text-muted);
-  font-size: var(--fs-md);
+  font-size: var(--fs-base);
 }
 .task-footer {
   display: flex;
@@ -315,7 +315,7 @@
   color: var(--text-subtle);
 }
 .inbox-item p {
-  font-size: var(--fs-xs);
+  font-size: var(--fs-sm);
   color: var(--text-subtle);
   white-space: nowrap;
   overflow: hidden;

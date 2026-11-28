@@ -53,14 +53,15 @@
   letter-spacing: -0.7px;
 }
 .brand strong > span {
-  font-size: var(--fs-md);
+  font-size: var(--fs-base);
   margin-left: 6px;
   letter-spacing: 0;
   font-weight: 500;
 }
 .brand small {
   display: block;
-  font-size: var(--fs-2xs);
+  font-size: var(--fs-xs);
+  white-space: nowrap;
   margin-top: 6px;
   color: var(--text-muted);
 }
@@ -116,7 +117,7 @@
   color: var(--text-muted);
 }
 .sidebar-note p {
-  font-size: var(--fs-md);
+  font-size: var(--fs-base);
   margin-top: 12px;
   line-height: 2.1;
   color: var(--text-muted);
@@ -221,11 +222,11 @@ main {
 }
 .page-heading .eyebrow {
   margin-bottom: 9px;
-  font-size: var(--fs-2xs);
+  font-size: var(--fs-xs);
   letter-spacing: 1.9px;
 }
 .page-heading p {
-  font-size: var(--fs-md);
+  font-size: var(--fs-base);
   margin-top: 8px;
   color: var(--text-muted);
 }
