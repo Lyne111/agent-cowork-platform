@@ -1,4 +1,4 @@
-import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { execFile, spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { StringDecoder } from 'node:string_decoder';
 
@@ -37,6 +37,7 @@ export class StdioJsonRpcTransport extends EventEmitter {
   private buffer = '';
   private closed = false;
   private spawned = false;
+  private killTimer?: ReturnType<typeof setTimeout>;
   readonly started: Promise<void>;
 
   constructor(options: TransportOptions) {
@@ -63,6 +64,7 @@ export class StdioJsonRpcTransport extends EventEmitter {
     this.child.stdin.on('error', () => this.fail(new JsonRpcFailure('Provider input disconnected.', 'unknown', 'PIPE_FAILED')));
     this.child.stderr.resume();
     this.child.once('exit', (code, signal) => {
+      if (this.killTimer) { clearTimeout(this.killTimer); this.killTimer = undefined; }
       this.fail(new JsonRpcFailure('Provider process exited; execution requires reconciliation.', this.spawned ? 'unknown' : 'not_sent', 'PROCESS_EXIT'));
       this.emit('exit', { code, signal });
     });
@@ -106,11 +108,35 @@ export class StdioJsonRpcTransport extends EventEmitter {
 
   invalidateRequest(id: RpcId): void { this.incoming.delete(id); }
 
-  /** Stops only this owned transport process. This does NOT prove native descendants stopped. */
+  /** Stops this owned transport process (escalating on Windows if needed). Does NOT prove native descendants stopped on protocol layers. */
   close(): void {
     this.fail(new JsonRpcFailure('Transport closed; native execution may require reconciliation.', 'unknown', 'CLOSED'));
     this.child.stdin.end();
-    if (this.child.exitCode === null && this.child.signalCode === null) this.child.kill('SIGTERM');
+    this.terminateChild();
+  }
+
+  private terminateChild(immediate = false): void {
+    if (this.child.exitCode !== null || this.child.signalCode !== null) return;
+    const pid = this.child.pid;
+    if (process.platform === 'win32' && pid) {
+      if (immediate) {
+        if (this.killTimer) { clearTimeout(this.killTimer); this.killTimer = undefined; }
+        execFile('taskkill', ['/T', '/F', '/PID', String(pid)], { windowsHide: true }, () => {});
+        return;
+      }
+      // Allow brief graceful stdin-EOF exit before force-killing the Windows process tree.
+      if (!this.killTimer) {
+        this.killTimer = setTimeout(() => {
+          this.killTimer = undefined;
+          if (this.child.exitCode === null && this.child.signalCode === null) {
+            execFile('taskkill', ['/T', '/F', '/PID', String(pid)], { windowsHide: true }, () => {});
+          }
+        }, 400);
+        this.killTimer.unref();
+      }
+      return;
+    }
+    this.child.kill('SIGTERM');
   }
 
   private encode(message: unknown): string {
@@ -164,7 +190,7 @@ export class StdioJsonRpcTransport extends EventEmitter {
 
   private protocolFailure(): void {
     this.fail(new JsonRpcFailure('Malformed or oversized provider output.', 'unknown', 'PROTOCOL_ERROR'));
-    this.child.kill('SIGTERM');
+    this.terminateChild(true);
   }
   private fail(error: JsonRpcFailure): void {
     if (this.closed) return;

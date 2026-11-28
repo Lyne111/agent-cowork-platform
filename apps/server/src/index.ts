@@ -91,8 +91,14 @@ export async function buildServer(options: ServerOptions) {
       expectedVersion: body.expectedVersion === undefined ? undefined : integer(body.expectedVersion, '规则版本', 1),
     });
   });
-  app.get('/api/rules/export', async (_request, reply) => {
-    const rules = core.snapshot().rules;
+  app.get<{ Querystring: { history?: string } }>('/api/rules/export', async (request, reply) => {
+    const allRules = core.snapshot().rules;
+    const rules = request.query.history === 'true'
+      ? allRules
+      : Object.values(allRules.reduce<Record<string, typeof allRules[number]>>((latest, rule) => {
+          if (!latest[rule.id] || latest[rule.id].version < rule.version) latest[rule.id] = rule;
+          return latest;
+        }, {}));
     reply.header('Content-Disposition', 'attachment; filename="agent-cowork-rules.md"').type('text/markdown; charset=utf-8');
     return `# Agent Cowork 规则导出\n\n导入时需要用户检查范围和内容并确认。\n\n${rules.map(rule => `## ${rule.id} · v${rule.version}\n\n范围：${rule.scope}；项目：${rule.projectId ?? '无'}；角色：${rule.profileId ?? '无'}\n\n类型：${rule.kind}；来源：${rule.source}\n\n${rule.content}\n`).join('\n')}`;
   });
@@ -147,6 +153,12 @@ export async function buildServer(options: ServerOptions) {
     const body = object(request.body, ['version', 'profileId', 'artifactId', 'reason']);
     return core.skipReview({ taskId: request.params.id, expectedVersion: integer(body.version, '任务版本', 1), profileId: text(body.profileId, '复核者', 120), artifactId: text(body.artifactId, '成果版本', 120), reason: text(body.reason, '跳过原因', 2000) }, 'user');
   });
+  app.post<{ Params: { id: string } }>('/api/runs/:id/reconcile', async request => {
+    const body = object(request.body, ['status', 'evidence']);
+    const status = choice(body.status, '核对状态', ['stopped', 'failed'] as const);
+    const evidence = text(body.evidence, '核对说明', 2000);
+    return core.reconcileRun({ runId: request.params.id, status, evidence: `[用户人工核对] ${evidence}` });
+  });
   app.post('/api/control/pause', async request => {
     const body = object(request.body, ['paused']);
     const paused = core.setPaused(bool(body.paused, '暂停状态'));
@@ -182,6 +194,7 @@ export async function buildServer(options: ServerOptions) {
     reply.raw.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-store', 'Connection': 'keep-alive', 'X-Content-Type-Options': 'nosniff' });
     reply.raw.write(': connected\n\n');
     const emit = () => {
+      if (reply.raw.writableEnded || reply.raw.destroyed) return;
       for (const event of core.eventsAfter(cursor)) {
         reply.raw.write(`id: ${event.seq}\nevent: change\ndata: ${JSON.stringify(event)}\n\n`);
         cursor = event.seq;

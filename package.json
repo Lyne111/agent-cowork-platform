@@ -1,6 +1,6 @@
 {
   "name": "agent-cowork-platform",
-  "version": "0.1.0-dev.1",
+  "version": "0.1.0",
   "private": true,
   "license": "Apache-2.0",
   "type": "module",
@@ -15,7 +15,7 @@
     "test": "node scripts/test.mjs",
     "test:browser": "tsx scripts/browser-smoke.ts",
     "doctor": "tsx scripts/doctor.ts",
-    "package": "python3 scripts/package.py"
+    "package": "node scripts/package.mjs"
   },
   "dependencies": {
     "@fastify/static": "10.1.10",

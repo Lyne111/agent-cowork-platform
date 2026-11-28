@@ -7,13 +7,32 @@ export type Mutate = (path: string, body: unknown, success?: string) => Promise<
 type Common = { state: AppState; busy: boolean; mutate: Mutate; done: () => void };
 function actions(busy: boolean, label: string, disabled = false) { return <div className="form-actions"><button type="submit" className="button primary" disabled={busy || disabled}>{busy ? '正在保存…' : label}</button></div>; }
 
+function stripWrappingQuotes(value: string, trimUnquoted = false): string {
+  // 兼容 Windows 资源管理器“复制文件地址”自带的首尾成对引号
+  let current = value.trim();
+  while (
+    current.length >= 2 &&
+    ((current.startsWith('"') && current.endsWith('"')) || (current.startsWith("'") && current.endsWith("'")))
+  ) {
+    current = current.slice(1, -1).trim();
+  }
+  if (!trimUnquoted && current === value.trim()) return value;
+  return current;
+}
+
 export function ProjectForm({ busy, mutate, done }: Common) {
   const [name, setName] = useState(''); const [path, setPath] = useState('');
-  async function submit(event: FormEvent) { event.preventDefault(); if (await mutate('/api/projects', { name, path }, '项目已添加')) done(); }
+  async function submit(event: FormEvent) {
+    event.preventDefault();
+    const normalizedPath = stripWrappingQuotes(path, true);
+    setPath(normalizedPath);
+    if (!normalizedPath) return;
+    if (await mutate('/api/projects', { name, path: normalizedPath }, '项目已添加')) done();
+  }
   return <form onSubmit={submit}>
     <p className="form-intro">选择本地服务所在电脑上的 Git 仓库。工作台会检查目录和已提交的基准版本。</p>
     <Field label="项目名称"><input autoFocus value={name} onChange={(e) => setName(e.target.value)} required maxLength={120} placeholder="例如：客户管理系统" /></Field>
-    <Field label="仓库绝对路径" hint="请输入运行本地服务的电脑上的 Git 仓库绝对路径，例如 C:\Projects\my-project。"><input value={path} onChange={(e) => setPath(e.target.value)} required placeholder="C:\Projects\my-project" autoComplete="off" spellCheck={false} /></Field>
+    <Field label="仓库绝对路径" hint="请输入运行本地服务的电脑上的 Git 仓库绝对路径，例如 C:\Projects\my-project（粘贴时会自动去除首尾成对引号）。"><input value={path} onChange={(e) => setPath(stripWrappingQuotes(e.target.value))} onBlur={() => setPath((prev) => stripWrappingQuotes(prev, true))} required placeholder="C:\Projects\my-project" autoComplete="off" spellCheck={false} /></Field>
     <div className="callout">项目须已有 Git 提交。工作台会保留你的未提交修改；开始写任务前需要先处理这些修改。</div>
     {actions(busy, '检查并添加项目')}
   </form>;

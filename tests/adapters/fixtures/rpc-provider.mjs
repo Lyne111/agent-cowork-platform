@@ -25,8 +25,14 @@ input.on('line', line => {
     process.stdout.write('not-json\n');
   } else if (message.method === 'internal-error') {
     send({ id: message.id, error: { code: -32603, message: 'Internal failure after operation' } });
+  } else if (message.method === 'crlf') {
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: message.id, result: message.params }) + '\r\n');
   } else if (message.method === 'initialize') {
-    send({ id: message.id, result: { platformFamily: 'unix', platformOs: 'linux', userAgent: 'fixture', codexHome: '/not-real' } });
+    if (message.params && typeof message.params.protocolVersion === 'number') {
+      send({ id: message.id, result: { protocolVersion: 1, agentCapabilities: {}, agentInfo: { name: 'Antigravity ACP Server', version: '1.5.18' } } });
+    } else {
+      send({ id: message.id, result: { platformFamily: 'unix', platformOs: 'linux', userAgent: 'fixture', codexHome: '/not-real' } });
+    }
   } else if (message.id !== undefined) {
     send({ id: message.id, error: { code: -32601, message: 'Method not found' } });
   }

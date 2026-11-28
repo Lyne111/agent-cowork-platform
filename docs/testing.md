@@ -1,44 +1,48 @@
-# 开发版验证记录
+# 测试与发布验证记录
 
-日期：2026-11-09。当前产物为 `0.1.0-dev.1`，不是已经通过全部 v0.1 发布验收的版本。
+最后更新：2026-11-28。本页记录 v0.1.0 的跨平台测试基线、重现命令与未完成的高级能力边界。
 
-## 当前环境实际执行
+## 环境与验证状态总览
 
-Linux，Node.js 24.22.1，npm 11.9.0。原生工具详情及兼容性阻塞见 [compatibility.md](compatibility.md)。
-
-| 检查 | 结果 | 证据范围 |
+| 环境 / 检查项 | 当前状态 | 证据范围与说明 |
 | --- | --- | --- |
-| `npm run build` | 通过 | TypeScript 严格检查与 Vite 生产构建 |
-| `npm test` | 43 项通过，0 失败，0 跳过 | 9 项传输与探测、14 项核心、10 项 HTTP/调度、10 项 Git/成果 |
-| `npm run test:browser` | 通过 | 真实 Chromium、真实本地服务及临时 Git 项目，未注入模拟页面或伪造 API |
-| Codex 初始化 | 通过 | 在原生状态目录可写时，通过实际 stdio 传输完成 initialize/initialized；没有发起模型任务 |
-| Antigravity、Harness 真实执行 | 未执行 | 当前环境没有 `agy`、`dsh` 及对应已验证配置 |
-| Windows 本机验证 | 未执行 | 尚未在 Windows 环境中实测；已提供 CI 配置，未确认其远端运行结果 |
+| Linux (Node 24.22.1) 开发基线 | 已通过（历史记录） | `npm run build`、`npm test`（43 项）、`npm run test:browser`、Codex stdio 握手 |
+| Windows 本机初始基线 (Node 24.22.3) | 已修复并复验通过 | 初次实测暴露 `workspace.test.ts:66`（8.3 短路径 vs `realpath`）及 `package.py` 缺 Python 阻塞，均已在 v0.1.0 修复 |
+| Windows v0.1.0 首版发布验收 (Node 24.22.3 + Git 2.56.1.windows.1) | **已全部通过（6/6 门禁签字）** | `npm.cmd run build`、`npm.cmd test`（**54/54 通过，0 失败，0 跳过**：`transport` 12、`core` 14、`server` 13、`workspace` 15）、`npm.cmd run test:browser`（Chrome 无错）、`doctor` 含 `codex 0.170.0`/`agy 1.5.18` 只读握手与 `dsh` 未安装诊断（`--require-ready` 返回 2）、`npm.cmd run package`（60 文件 ZIP + SHA256 一致）及含中文空格目录 `install.cmd` 冷启动与二次重启（`/`、`/api/session`、`/api/state` 均返回 200） |
 
-浏览器检查包含：添加带中文路径的 Git 项目、创建和修改规则版本、创建角色、两次独立创建内容相同的任务、保存讨论而不派单、未验证工具按钮禁用、暂停与刷新后的持久状态，以及桌面和窄屏布局。过程中修复了编辑表单的标签定位和未确认按钮状态；最终运行无未捕获的浏览器错误。
+## 测试覆盖说明
 
-核心/集成测试使用真实 SQLite 和临时 Git 仓库。协议对端与执行者使用明确标记的测试夹具。夹具会实际写文件，服务实际创建 worktree、捕获成果、核验哈希、运行两次夹具复核并接受用户验收；该结果只证明内部编排，不能记为三家真实协作 A02 通过。
+核心/集成测试使用真实 SQLite（WAL）和临时 Git 仓库；协议对端与执行者使用明确标记的测试夹具，不访问付费模型。夹具会实际写文件，服务实际创建 worktree、捕获成果、核验哈希、运行两次夹具复核并接受用户验收；该结果只证明内部编排可靠，不能记为三家真实协作 A02 通过。
 
-已覆盖发送结果不明时不重投、重复及冲突请求、停用角色与暂停派单、迟到事件、固定成果与旧验收页面、原生问题回调去重、停止请求无响应、SSE 断线补读、第二服务实例拒绝、篡改成果及额外文件注入等回归。
+已覆盖能力边界：
+- 发送结果不明时不重投、重复及冲突请求幂等去重、停用角色与暂停派单、迟到事件隔离。
+- 固定成果不可变与 SHA-256 防篡改、旧验收页面失效、原生问题回调去重、停止请求无响应保持 `stopping`。
+- `unverified` 状态服务重启恢复保护与人工核对（`POST /api/runs/:id/reconcile`）、SSE 断线补读、第二服务实例文件锁拒绝。
+- Windows 8.3 短路径 / 大小写碰撞、`core.autocrlf=true`、只读目录/文件清理、NTFS junction 防护等专项回归（共 54 项单元/集成测试全部通过）。
 
-## 重现
+## 重现步骤
 
-```text
-npm ci
-npm run build
-npm test
-npm run doctor
+Windows PowerShell 中请使用 `npm.cmd`：
+
+```powershell
+node scripts/check-prerequisites.mjs
+npm.cmd ci
+npm.cmd run build
+npm.cmd test
+npm.cmd run doctor -- --json
+npm.cmd run test:browser
+npm.cmd run package
 ```
 
-浏览器检查额外需要 Chromium。可以安装 Playwright 管理的浏览器后执行 `npm run test:browser`，或通过 `CHROMIUM_PATH` 指向已有 Chromium。本次 Linux 验证环境使用 `/usr/bin/chromium`。浏览器脚本会创建并清理临时项目与数据库；截图写入被 Git 忽略的 `artifacts/`。
+浏览器端到端验证说明：`scripts/browser-smoke.ts` 会自动探测 Windows 本机 Chrome / Edge 与 Linux Chromium（也可通过 `CHROMIUM_PATH` 环境变量覆盖，或执行 `npx playwright install chromium`）。验证过程会创建并清理含中文与空格的临时项目与数据库；截图写入被 Git 忽略的 `artifacts/` 目录。
 
-## 尚未完成的发布条件
+打包校验说明：`npm.cmd run package` 执行零依赖的 `scripts/package.mjs`，产出 `artifacts/agent-cowork-platform-v0.1.0.zip` 与 `artifacts/agent-cowork-platform-v0.1.0.zip.sha256`。
 
-- A01、A02：三家原生运行器与真实协作尚未接入生产派单；安装或握手成功不能替代实际任务验证。
-- A08—A10、A12：内部停止、审批、恢复及权限检查有测试，原生客户端的权限范围、子执行终止、真实只读复核和恢复仍需逐家验证。
-- Harness 的真实 `ask_user` 桥接，以及三家原生审批字段与答案回传，需要在已锁定版本中完成。
-- A19：基础上下文快照与固定成果已实现；更完整的用户决策交接、上下文长度处理还需结合实际原生接口验证。
-- A20：全局暂停、流程次数、并发占用与未知用量显示有测试；可配置时长/用量阈值及提醒策略尚未实现。
-- Windows 路径、CLI 启动、登录、真实权限与完整 A01—A20 发布验收尚未执行。ZIP 是交付方式，不是 Windows 兼容性证明。
+## 尚未完成的发布后演进条件（不纳入 v0.1.0 真实派单）
 
-生产派单保持禁用，并且没有通过界面、环境变量或配置文件绕过该限制的开关。后续需在完成兼容性验证后实现并接入真实 RuntimeAdapter；测试用适配器不随生产启动启用。
+- **A01、A02**：三家原生运行器与真实协作尚未接入生产派单；安装或协议握手成功不能替代实际任务验证。
+- **A08—A10、A12**：内部停止、审批、恢复及权限检查已测试，原生客户端的权限范围、子执行终止、真实只读复核和恢复仍需在锁定版本上逐家验证。
+- **Harness `ask_user` 桥接与审批映射**：需在拥有独立可测 `dsh` CLI 与锁定版本后完成实测。
+- **A19 / A20 增强**：更完整的上下文超限接力与可配置时长/用量提醒阈值留待后续版本。
+
+生产派单保持禁用（`dispatchReady: false`），并且没有通过界面、环境变量或配置文件绕过该限制的开关。

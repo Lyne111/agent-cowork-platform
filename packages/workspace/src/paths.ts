@@ -16,9 +16,33 @@ export function safeId(value: string): string {
   return value;
 }
 
+function normalizeForCompare(value: string): string {
+  const resolved = path.resolve(value);
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
 export function containsPath(parent: string, child: string): boolean {
-  const relative = path.relative(parent, child);
+  const relative = path.relative(normalizeForCompare(parent), normalizeForCompare(child));
   return relative === '' || (!relative.startsWith(`..${path.sep}`) && relative !== '..' && !path.isAbsolute(relative));
+}
+
+/** 向上查找最近已存在祖先目录并执行 realpath，再拼接剩余规范化路径。 */
+export async function resolveCanonicalPath(value: string): Promise<string> {
+  let current = path.resolve(value);
+  const trailing: string[] = [];
+  while (true) {
+    try {
+      const resolved = await realpath(current);
+      return trailing.length === 0 ? resolved : path.join(resolved, ...trailing);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code !== 'ENOENT' && code !== 'ENOTDIR') throw error;
+      const parent = path.dirname(current);
+      if (parent === current) throw error;
+      trailing.unshift(path.basename(current));
+      current = parent;
+    }
+  }
 }
 
 export function safeRelative(value: string): string {

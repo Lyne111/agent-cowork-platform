@@ -31,25 +31,39 @@ export const providers: ReadonlyArray<{ id: ProviderId; name: string; command: s
   { id: 'deepseek-harness', name: 'DeepSeek Harness', command: 'dsh' },
 ];
 
-/** Resolve a program without invoking a shell or interpreting its contents. */
-export async function resolveExecutable(command: string): Promise<string | null> {
-  if (!command || command.includes('\0')) return null;
+const isWindowsScript = (filePath: string) => process.platform === 'win32' && /\.(cmd|bat)$/i.test(filePath);
+
+async function resolveExecutableDetailed(command: string): Promise<{ executable: string | null; shadowedScripts: string[] }> {
+  if (!command || command.includes('\0')) return { executable: null, shadowedScripts: [] };
   const explicit = isAbsolute(command) || command.includes('/') || command.includes('\\');
   const directories = explicit ? [''] : (process.env.PATH ?? '').split(delimiter).filter(Boolean);
   const suffixes = process.platform === 'win32' && !extname(command)
     ? ['', ...(process.env.PATHEXT ?? '.EXE;.COM;.BAT;.CMD').split(';')]
     : [''];
+  let firstScript: string | null = null;
+  const shadowedScripts: string[] = [];
   for (const directory of directories) {
     for (const suffix of suffixes) {
       const candidate = directory ? join(directory, command + suffix) : command + suffix;
       try {
         await access(candidate, process.platform === 'win32' ? constants.F_OK : constants.X_OK);
         if (!(await stat(candidate)).isFile()) continue;
-        return await realpath(candidate);
+        const resolved = await realpath(candidate);
+        if (isWindowsScript(resolved)) {
+          if (!firstScript) firstScript = resolved;
+          if (!shadowedScripts.includes(resolved)) shadowedScripts.push(resolved);
+          continue;
+        }
+        return { executable: resolved, shadowedScripts };
       } catch { /* Try the next PATH entry. */ }
     }
   }
-  return null;
+  return { executable: firstScript, shadowedScripts: [] };
+}
+
+/** Resolve a program without invoking a shell or interpreting its contents. */
+export async function resolveExecutable(command: string): Promise<string | null> {
+  return (await resolveExecutableDetailed(command)).executable;
 }
 
 export async function probeProvider(
@@ -67,7 +81,7 @@ export async function probeProvider(
     platform: process.platform, checkedAt: new Date().toISOString(),
     dispatchReady: false, capabilities, issues: [],
   };
-  const executable = await resolveExecutable(command);
+  const { executable, shadowedScripts } = await resolveExecutableDetailed(command);
   if (!executable) {
     capabilities.installation = { state: 'unsupported', detail: '当前 PATH 中未找到工具；这表示本机缺少安装，不代表厂商不支持该功能。' };
     result.issues.push(`未找到 ${definition.command}，请按该工具官方说明安装并完成登录。`);
@@ -76,7 +90,7 @@ export async function probeProvider(
   result.installed = true;
   // Do not turn untrusted text into cmd.exe arguments. npm .cmd shims require
   // an explicitly selected native executable or a future audited launcher.
-  if (process.platform === 'win32' && /\.(cmd|bat)$/i.test(executable)) {
+  if (isWindowsScript(executable)) {
     capabilities.installation = { state: 'supported', detail: '发现 Windows 命令脚本。' };
     result.issues.push('当前探测器不经 Shell 运行 .cmd/.bat；请使用官方原生 .exe。脚本启动方式待单独验证。');
     return result;
@@ -97,6 +111,9 @@ export async function probeProvider(
   });
   result.version = version.version;
   capabilities.installation = { state: 'supported', detail: version.version ? `发现工具，报告版本 ${version.version}。` : '发现可执行文件，版本未确认。' };
+  if (shadowedScripts.length > 0) {
+    result.issues.push(`已跳过 PATH 中靠前的脚本封装（${shadowedScripts[0]}），改用原生可执行文件。`);
+  }
   if (version.reason) result.issues.push(version.reason);
   result.issues.push('尚未验证真实任务、目录限制、停止及恢复；原生派单保持禁用。');
   return result;

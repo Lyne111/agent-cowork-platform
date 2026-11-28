@@ -1,0 +1,78 @@
+name: Release
+on:
+  push:
+    tags:
+      - 'v*'
+permissions:
+  contents: write
+jobs:
+  verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: '.node-version'
+          cache: npm
+      - run: node scripts/check-prerequisites.mjs
+      - run: npm ci
+      - run: npm run build
+      - run: npm test
+      - run: npm run doctor -- --json
+      - run: npm run package
+
+  publish:
+    needs: verify
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: '.node-version'
+          cache: npm
+      - name: Verify tag matches package.json version
+        run: |
+          node -e "
+            const fs = require('node:fs');
+            const pkg = JSON.parse(fs.readFileSync('package.json', 'utf8'));
+            const expected = 'v' + pkg.version;
+            if (process.env.GITHUB_REF_NAME !== expected) {
+              throw new Error('Tag ' + process.env.GITHUB_REF_NAME + ' does not match package.json version ' + expected);
+            }
+          "
+      - run: node scripts/check-prerequisites.mjs
+      - run: npm ci
+      - run: npm run build
+      - run: npm run doctor -- --json
+      - run: npm run package
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          VERSION="${TAG#v}"
+          ZIP="artifacts/agent-cowork-platform-v${VERSION}.zip"
+          SHA="${ZIP}.sha256"
+          cat > release-notes.md <<'EOF'
+          ## Agent Cowork Platform
+
+          本机运行的多 AI 协作工作台（核心编排、工作区与成果版本控制、安全策略及 CLI 安装/协议诊断）。
+
+          ### 验证产物
+          Windows PowerShell 校验压缩包 SHA-256：
+          ```powershell
+          (Get-FileHash .\agent-cowork-platform-v0.1.0.zip -Algorithm SHA256).Hash
+          ```
+          请与随附 `.zip.sha256` 文件对比一致后再解压执行 `install.cmd`。
+
+          ### 诚实边界声明
+          - 当前发行版本未开启三家原生 CLI 生产派单（`dispatchReady` 保持 `false`），不将测试夹具或协议握手替代为真实任务验收。
+          - 完整能力边界、Windows 环境要求与验证记录见仓库内 `README.md`、`CHANGELOG.md`、`docs/compatibility.md` 与 `docs/testing.md`。
+          EOF
+          gh release create "$TAG" "$ZIP" "$SHA" \
+            --title "Agent Cowork Platform $TAG" \
+            --notes-file release-notes.md

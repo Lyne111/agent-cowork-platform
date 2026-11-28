@@ -4,8 +4,19 @@ import { buildServer } from './index.js';
 const port = Number(process.env.AGENT_COWORK_PORT || '3210');
 const dataDir = resolve(process.env.AGENT_COWORK_DATA_DIR || '.local-data');
 const { app } = await buildServer({ dataDir, port });
-await app.listen({ host: '127.0.0.1', port });
-console.log(`Agent Cowork is listening on 127.0.0.1:${port}`);
+try {
+  await app.listen({ host: '127.0.0.1', port });
+} catch (error) {
+  const code = (error as { code?: string }).code;
+  if (code === 'EADDRINUSE') {
+    console.error(`端口 ${port} 已被占用，请关闭占用该端口的程序或设置 AGENT_COWORK_PORT 环境变量后重试。`);
+  } else {
+    console.error(error instanceof Error ? error.message : '服务启动失败。');
+  }
+  await app.close().catch(() => undefined);
+  process.exit(1);
+}
+console.log(`Agent Cowork is listening on http://127.0.0.1:${port}`);
 console.log(`Application data: ${dataDir}`);
 let closing = false;
 for (const signal of ['SIGINT', 'SIGTERM'] as const) {

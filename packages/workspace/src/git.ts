@@ -2,7 +2,7 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { lstat, mkdir, open, realpath, readdir, unlink } from 'node:fs/promises';
 import path from 'node:path';
-import { containsPath, ensureDirectory, safeId, WorkspaceError } from './paths.js';
+import { containsPath, ensureDirectory, resolveCanonicalPath, safeId, WorkspaceError } from './paths.js';
 
 const execFileAsync = promisify(execFile);
 export async function git(cwd: string, args: string[]): Promise<string> {
@@ -57,7 +57,8 @@ export async function createTaskWorkspace(projectPath: string, baseCommit: strin
   const project = await inspectProject(projectPath);
   if (project.dirty) throw new WorkspaceError('DIRTY_PROJECT', '项目存在未提交修改，请先由用户处理后再启动写任务。', 409);
   await resolveCommit(project.path, baseCommit);
-  if (containsPath(project.path, path.resolve(workspaceRoot)) || containsPath(path.resolve(workspaceRoot), project.path)) {
+  const canonicalWorkspaceRoot = await resolveCanonicalPath(workspaceRoot);
+  if (containsPath(project.path, canonicalWorkspaceRoot) || containsPath(canonicalWorkspaceRoot, project.path)) {
     throw new WorkspaceError('WORKSPACE_OVERLAP', '任务工作区目录必须与原项目目录分开。');
   }
   const root = await ensureDirectory(workspaceRoot);

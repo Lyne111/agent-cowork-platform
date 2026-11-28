@@ -1,12 +1,48 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises';
+import { chmod, lstat, mkdtemp, mkdir, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { resolve, join } from 'node:path';
 import { createServer } from 'node:net';
 import { chromium } from 'playwright';
 import { buildServer } from '../apps/server/src/index.js';
+
+/** 探测本机已安装的 Chromium / Chrome / Edge 可执行文件，优先使用 CHROMIUM_PATH。 */
+function findBrowserExecutable(): string | undefined {
+  if (process.env.CHROMIUM_PATH) return process.env.CHROMIUM_PATH;
+  const candidates = process.platform === 'win32'
+    ? [
+        'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
+        'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe',
+        process.env.LOCALAPPDATA ? join(process.env.LOCALAPPDATA, 'Google\\Chrome\\Application\\chrome.exe') : '',
+        'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
+        'C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe',
+        process.env.LOCALAPPDATA ? join(process.env.LOCALAPPDATA, 'Microsoft\\Edge\\Application\\msedge.exe') : '',
+      ].filter(Boolean)
+    : ['/usr/bin/chromium', '/usr/bin/chromium-browser', '/usr/bin/google-chrome'];
+  return candidates.find(candidate => existsSync(candidate));
+}
+
+/** 递归解除目录与文件只读属性，避免 Windows 清理临时 .git 或只读快照时触发 EPERM。 */
+async function makeTreeWritable(target: string): Promise<void> {
+  let stat;
+  try {
+    stat = await lstat(target);
+  } catch {
+    return;
+  }
+  if (stat.isSymbolicLink()) return;
+  if (stat.isDirectory()) {
+    await chmod(target, 0o700).catch(() => {});
+    const entries = await readdir(target).catch(() => []);
+    for (const entry of entries) {
+      await makeTreeWritable(join(target, entry));
+    }
+    return;
+  }
+  await chmod(target, 0o600).catch(() => {});
+}
 
 const root = resolve(import.meta.dirname, '..');
 const temporary = await mkdtemp(join(tmpdir(), 'cowork-browser-'));
@@ -24,12 +60,19 @@ const port = address.port;
 await new Promise<void>(resolve => reservation.close(() => resolve()));
 const server = await buildServer({ dataDir: join(temporary, 'data'), port });
 await server.app.listen({ host: '127.0.0.1', port });
-const executablePath = process.env.CHROMIUM_PATH || (existsSync('/usr/bin/chromium') ? '/usr/bin/chromium' : undefined);
+const executablePath = findBrowserExecutable();
 let browser: Awaited<ReturnType<typeof chromium.launch>> | undefined;
 let diagnosticPage: Awaited<ReturnType<NonNullable<typeof browser>['newPage']>> | undefined;
 const errors: string[] = [];
 try {
-  browser = await chromium.launch({ executablePath, headless: true });
+  try {
+    browser = await chromium.launch({ executablePath, headless: true });
+  } catch (launchError) {
+    const hint = executablePath
+      ? `已尝试浏览器路径 ${executablePath}`
+      : '未探测到本机 Chrome/Edge/Chromium；请设置 CHROMIUM_PATH 或运行 npx playwright install chromium';
+    throw new Error(`无法启动无头浏览器（${hint}）：${(launchError as Error).message}`);
+  }
   const page = await browser.newPage({ viewport: { width: 1440, height: 1000 }, locale: 'zh-CN' });
   diagnosticPage = page;
   page.on('pageerror', error => errors.push(error.message));
@@ -105,5 +148,6 @@ try {
 } finally {
   await browser?.close();
   await server.app.close();
-  await rm(temporary, { recursive: true, force: true });
+  await makeTreeWritable(temporary);
+  await rm(temporary, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
 }

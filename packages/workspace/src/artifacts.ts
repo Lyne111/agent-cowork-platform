@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { chmod, lstat, mkdir, readdir, realpath, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { git, resolveCommit } from './git.js';
-import { containsPath, ensureDirectory, readRegularFile, regularFile, safeId, safeRelative, WorkspaceError } from './paths.js';
+import { containsPath, ensureDirectory, readRegularFile, regularFile, resolveCanonicalPath, safeId, safeRelative, WorkspaceError } from './paths.js';
 
 export interface ManifestEntry {
   path: string;
@@ -116,7 +116,8 @@ export async function captureArtifact(input: ArtifactInput): Promise<ArtifactCap
   const gitRoot = await realpath((await git(workspace, ['rev-parse', '--show-toplevel'])).trim());
   if (gitRoot !== workspace) throw new WorkspaceError('NOT_REPOSITORY_ROOT', '成果必须从分配的完整工作区生成。');
   await resolveCommit(workspace, input.baseCommit);
-  if (containsPath(workspace, path.resolve(input.artifactRoot)) || containsPath(path.resolve(input.artifactRoot), workspace)) {
+  const canonicalArtifactRoot = await resolveCanonicalPath(input.artifactRoot);
+  if (containsPath(workspace, canonicalArtifactRoot) || containsPath(canonicalArtifactRoot, workspace)) {
     throw new WorkspaceError('ARTIFACT_OVERLAP', '成果存储与活动工作区必须分开。');
   }
   const root = await ensureDirectory(input.artifactRoot);

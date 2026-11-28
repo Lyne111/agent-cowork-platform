@@ -3,24 +3,55 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { chmod, lstat, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises';
+import { chmod, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { captureArtifact, createTaskWorkspace, inspectProject, readArtifactFile, verifyArtifact } from '../../packages/workspace/src/index.js';
+import { captureArtifact, containsPath, createTaskWorkspace, inspectProject, readArtifactFile, resolveCanonicalPath, verifyArtifact } from '../../packages/workspace/src/index.js';
 
 const exec = promisify(execFile);
 const git = async (cwd: string, ...args: string[]) => (await exec('git', ['-C', cwd, ...args])).stdout.trim();
 
 async function writableTree(directory: string): Promise<void> {
-  await chmod(directory, 0o700);
-  for (const item of await readdir(directory, { withFileTypes: true })) {
-    if (item.isDirectory()) await writableTree(path.join(directory, item.name));
+  try {
+    await chmod(directory, 0o700);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
+    throw error;
   }
+  for (const item of await readdir(directory, { withFileTypes: true })) {
+    const full = path.join(directory, item.name);
+    if (item.isSymbolicLink()) continue;
+    if (item.isDirectory()) {
+      await writableTree(full);
+    } else {
+      await chmod(full, 0o600);
+    }
+  }
+}
+
+async function removeTree(directory: string): Promise<void> {
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    await writableTree(directory);
+    try {
+      await rm(directory, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+      return;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if ((code !== 'EPERM' && code !== 'EBUSY' && code !== 'ENOTEMPTY') || attempt === 4) throw error;
+      await new Promise(resolve => setTimeout(resolve, 50 * (attempt + 1)));
+    }
+  }
+}
+
+function swapPathCase(value: string): string {
+  const { root } = path.parse(value);
+  const rest = value.slice(root.length).replace(/[a-zA-Z]/g, ch => (ch === ch.toLowerCase() ? ch.toUpperCase() : ch.toLowerCase()));
+  return `${root.toLowerCase()}${rest}`;
 }
 
 async function fixture(t: test.TestContext) {
   const root = await mkdtemp(path.join(tmpdir(), 'cowork-workspace-'));
-  t.after(async () => { await writableTree(root); await rm(root, { recursive: true, force: true }); });
+  t.after(async () => { await removeTree(root); });
   const project = path.join(root, '项目 with spaces');
   await mkdir(project);
   await git(project, 'init', '-b', 'main');
@@ -171,4 +202,124 @@ test('rejects oversized snapshots explicitly and never registers a partial artif
   const work = await createTaskWorkspace(f.project, f.baseCommit, f.workspaces, 'run1');
   await assert.rejects(captureArtifact({ workspacePath: work.path, baseCommit: f.baseCommit, artifactRoot: f.artifacts, artifactId: 'artifact1', runId: 'run1', maxBytes: 1 }), { code: 'ARTIFACT_TOO_LARGE' });
   await assert.rejects(verifyArtifact(path.join(f.artifacts, 'artifact1')), { code: 'INCOMPLETE_ARTIFACT' });
+});
+
+test('resolves existing ancestor realpath and blocks 8.3 short-path and case-insensitive overlaps before mkdir', async t => {
+  const f = await fixture(t);
+  const canonicalProject = await realpath(f.project);
+  assert.equal(await resolveCanonicalPath(path.join(f.project, 'a', 'b')), path.join(canonicalProject, 'a', 'b'));
+
+  const work = await createTaskWorkspace(f.project, f.baseCommit, f.workspaces, 'run1');
+  await assert.rejects(
+    captureArtifact({ workspacePath: work.path, baseCommit: f.baseCommit, artifactRoot: path.join(f.workspaces, 'run1', 'nested-art'), artifactId: 'art1', runId: 'run1' }),
+    { code: 'ARTIFACT_OVERLAP' },
+  );
+  await assert.rejects(lstat(path.join(work.path, 'nested-art')), { code: 'ENOENT' });
+
+  if (process.platform === 'win32') {
+    const swappedProject = swapPathCase(canonicalProject);
+    assert.equal(containsPath(canonicalProject, path.join(swappedProject, 'nested')), true);
+    await assert.rejects(createTaskWorkspace(f.project, f.baseCommit, path.join(swappedProject, 'nested-case'), 'run2'), { code: 'WORKSPACE_OVERLAP' });
+    await assert.rejects(lstat(path.join(canonicalProject, 'nested-case')), { code: 'ENOENT' });
+
+    const swappedWork = swapPathCase(work.path);
+    await assert.rejects(
+      captureArtifact({ workspacePath: work.path, baseCommit: f.baseCommit, artifactRoot: path.join(swappedWork, 'nested-case-art'), artifactId: 'art2', runId: 'run1' }),
+      { code: 'ARTIFACT_OVERLAP' },
+    );
+    await assert.rejects(lstat(path.join(work.path, 'nested-case-art')), { code: 'ENOENT' });
+  }
+});
+
+test('rejects Windows case collisions in artifact manifest', async t => {
+  const f = await fixture(t);
+  const work = await createTaskWorkspace(f.project, f.baseCommit, f.workspaces, 'run1');
+  await mkdir(path.join(work.path, 'docs'));
+  await writeFile(path.join(work.path, 'docs', 'a.txt'), 'first\n');
+  await writeFile(path.join(work.path, 'docs', 'b.txt'), 'second\n');
+  if (process.platform === 'win32') {
+    const blob = await git(work.path, 'hash-object', '-w', 'docs/a.txt');
+    await git(work.path, 'update-index', '--add', '--cacheinfo', '100644', blob, 'Docs/a.txt');
+  } else {
+    await mkdir(path.join(work.path, 'Docs'));
+    await writeFile(path.join(work.path, 'Docs', 'a.txt'), 'first\n');
+  }
+  await assert.rejects(
+    captureArtifact({ workspacePath: work.path, baseCommit: f.baseCommit, artifactRoot: f.artifacts, artifactId: 'artifact1', runId: 'run1' }),
+    { code: 'CASE_COLLISION' },
+  );
+  await assert.rejects(verifyArtifact(path.join(f.artifacts, 'artifact1')), { code: 'INCOMPLETE_ARTIFACT' });
+});
+
+test('supports Chinese and space characters in workspaceRoot, artifactRoot and artifact files', async t => {
+  const f = await fixture(t);
+  const cnWorkspaces = path.join(f.root, '工作区 根目录');
+  const cnArtifacts = path.join(f.root, '成果 根目录');
+  const work = await createTaskWorkspace(f.project, f.baseCommit, cnWorkspaces, 'run-cn-1');
+  await mkdir(path.join(work.path, '子目录 空间'), { recursive: true });
+  await writeFile(path.join(work.path, '子目录 空间', '报告 说明.txt'), '中文内容\n');
+  const artifact = await captureArtifact({
+    workspacePath: work.path,
+    baseCommit: f.baseCommit,
+    artifactRoot: cnArtifacts,
+    artifactId: 'artifact-cn-1',
+    runId: 'run-cn-1',
+    summary: '中文路径测试',
+  });
+  assert.equal(artifact.manifest.find(x => x.path === '子目录 空间/报告 说明.txt')?.source, 'untracked');
+  const verified = await verifyArtifact(artifact.path, artifact.artifactHash);
+  assert.equal(verified.artifactHash, artifact.artifactHash);
+  assert.equal((await readArtifactFile(artifact.path, '子目录 空间/报告 说明.txt', artifact.artifactHash)).toString('utf8'), '中文内容\n');
+});
+
+test('rejects NTFS junctions in workspace, artifact capture and directory creation', async t => {
+  const f = await fixture(t);
+  const linkType = process.platform === 'win32' ? 'junction' : 'dir';
+  const outsideDir = path.join(f.root, 'outside-dir');
+  await mkdir(outsideDir);
+  await writeFile(path.join(outsideDir, 'secret.txt'), 'private');
+
+  const projectJunction = path.join(f.root, 'project-junction');
+  await symlink(await realpath(f.project), projectJunction, linkType);
+  await assert.rejects(createTaskWorkspace(f.project, f.baseCommit, path.join(projectJunction, 'nested'), 'run1'), { code: 'WORKSPACE_OVERLAP' });
+  await assert.rejects(lstat(path.join(f.project, 'nested')), { code: 'ENOENT' });
+
+  const outsideJunction = path.join(f.root, 'outside-junction');
+  await symlink(outsideDir, outsideJunction, linkType);
+  await assert.rejects(createTaskWorkspace(f.project, f.baseCommit, path.join(outsideJunction, 'sub'), 'run1'), { code: 'UNSAFE_DIRECTORY' });
+  await assert.rejects(lstat(path.join(outsideDir, 'sub')), { code: 'ENOENT' });
+
+  const work = await createTaskWorkspace(f.project, f.baseCommit, f.workspaces, 'run1');
+  await symlink(outsideDir, path.join(work.path, 'leak-dir'), linkType);
+  await assert.rejects(
+    captureArtifact({ workspacePath: work.path, baseCommit: f.baseCommit, artifactRoot: f.artifacts, artifactId: 'artifact1', runId: 'run1' }),
+    { code: 'SYMLINK_NOT_SUPPORTED' },
+  );
+  await assert.rejects(verifyArtifact(path.join(f.artifacts, 'artifact1')), { code: 'INCOMPLETE_ARTIFACT' });
+});
+
+test('keeps captureArtifact and verifyArtifact consistent under core.autocrlf=true', async t => {
+  const f = await fixture(t);
+  await git(f.project, 'config', 'core.autocrlf', 'true');
+  const work = await createTaskWorkspace(f.project, f.baseCommit, f.workspaces, 'run-crlf');
+  await git(work.path, 'config', 'core.autocrlf', 'true');
+  const trackedContent = 'line1\r\nline2\r\n';
+  const untrackedContent = 'note1\r\nnote2\r\n';
+  await writeFile(path.join(work.path, 'keep.txt'), trackedContent);
+  await writeFile(path.join(work.path, 'notes.txt'), untrackedContent);
+  const artifact = await captureArtifact({
+    workspacePath: work.path,
+    baseCommit: f.baseCommit,
+    artifactRoot: f.artifacts,
+    artifactId: 'artifact-crlf',
+    runId: 'run-crlf',
+  });
+  const verified = await verifyArtifact(artifact.path, artifact.artifactHash);
+  assert.equal(verified.artifactHash, artifact.artifactHash);
+  assert.equal(verified.diffHash, artifact.diffHash);
+  assert.equal((await readArtifactFile(artifact.path, 'keep.txt', artifact.artifactHash)).toString('utf8'), trackedContent);
+  assert.equal((await readArtifactFile(artifact.path, 'notes.txt', artifact.artifactHash)).toString('utf8'), untrackedContent);
+  const replay = await createTaskWorkspace(f.project, f.baseCommit, f.workspaces, 'replay-crlf');
+  await git(replay.path, 'apply', '--binary', artifact.diffPath);
+  assert.equal((await readFile(path.join(replay.path, 'keep.txt'), 'utf8')).replace(/\r\n/g, '\n'), 'line1\nline2\n');
 });

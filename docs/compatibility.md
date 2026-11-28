@@ -1,29 +1,28 @@
-# v0.1 接入兼容性与验证记录
+# v0.1.0 接入兼容性与验证记录
 
-验证日期：2026-11-09。当前构建是开发版本；A01 三家真实交付、A02 完整真实协作尚未通过。此记录区分已运行的检查、模拟传输测试和仍需验证的能力。
+最后更新：2026-11-28。本记录严格区分已完成检查、模拟传输测试以及仍待逐家实测验证的能力。
 
 ## 当前实现范围
 
-已实现安全的 CLI 安装/版本探测、能力状态模型、JSON-RPC 标准输入输出传输及 Codex 初始化助手。已处理消息分片、进度与最终响应分离、原生请求关联、重复/过期回答、超时/断线的不明投递语义。进程以可执行文件与参数数组启动，不拼接 Shell 命令，不打印凭据或原始 CLI 日志。
+已实现安全的 CLI 安装/版本探测（含 Windows `PATHEXT` 与 `.cmd`/`.exe` 区分）、能力状态模型、JSON-RPC 标准输入输出传输及只读协议初始化助手。已处理消息分片、进度与最终响应分离、原生请求关联、重复/过期回答、超时/断线的不明投递语义。进程以可执行文件与参数数组启动，不拼接 Shell 命令，不打印凭据或原始 CLI 日志。
 
-**生产执行适配器尚未完成，三家真实派单均保持禁用。** 安装 CLI、成功握手或勾选设置不能解除这个限制。后续需要实现并验证真实会话、审批、任务交付、目录限制、停止/恢复与各家的提问通道，再提交对应适配器实现和能力证据。不能把当前限制仅归因于缺少登录信息，也不能将测试夹具接入当成真实工具就绪。
+**生产执行适配器尚未完成，三家真实派单均保持禁用（`dispatchReady: false`）。** 安装 CLI、成功握手或勾选设置不能解除这个限制。后续需要实现并验证真实会话、审批、任务交付、目录限制、停止/恢复与各家的提问通道，再提交对应适配器实现和能力证据。不能把当前限制仅归因于缺少登录信息，也不能将测试夹具接入当成真实工具就绪。
 
-## 本次实测
+## 实测矩阵
 
-| 工具/平台 | 版本和启动方式 | 已确认 | 未确认或阻塞 |
+| 工具 / 平台 | 版本与启动方式 | 已确认 | 未确认或阻塞 |
 | --- | --- | --- | --- |
-| Codex / Linux | `codex-cli 0.167.0-alpha.4`；`codex app-server --stdio` | 版本命令；从安装的 CLI 生成 TypeScript 协议；在允许写入正常 Codex 数据目录的环境完成 `initialize → initialized` | 未创建线程或执行模型任务；审批、文件产出、停止、恢复、权限执行和用量均未验证 |
-| Antigravity / Linux | `agy` 未安装；方案拟用 `agy acp` | 探测器准确报告本机未安装 | 尚未锁定兼容版本，ACP 真实能力与登录未验证 |
-| DeepSeek Harness / Linux | `dsh` 未安装；方案拟用 `dsh --profile acp` | 探测器准确报告本机未安装 | 尚未锁定兼容版本，profile、ACP 扩展、提问与关闭后代行为未验证 |
-| 三家 / Windows | 未运行 | 无 | Windows 安装、启动、权限、停止、中文和空格路径等均待实测 |
+| Codex / Linux | `codex-cli 0.167.0-alpha.4`；`codex app-server --stdio` | 版本命令；生成 TypeScript 协议；在可写状态目录完成 `initialize → initialized` | 未创建线程或执行模型任务；审批、文件产出、停止、恢复、权限执行和用量均未验证 |
+| Codex / Windows | `codex-cli 0.170.0`（原生 `.exe`）；`app-server --stdio` | `doctor` 成功探测原生 `.exe` 与版本号；`--codex-handshake` 完成只读 `initialize → initialized`（`windows/windows`）；`--help` 确认存在 `app-server`、`exec`、`review` 子命令 | 真实会话、写任务、目录限制、审批、停止、恢复与用量均未完成 Windows 实测 |
+| Antigravity / Windows | `agy.exe 1.5.18`（原生 `.exe`）；`acp --stdio` | `doctor` 成功探测原生 `.exe` 与版本号；`--agy-handshake` 完成只读 ACP `initialize`（`Antigravity ACP Server 1.5.18`，协议 v1）；`--help` 确认存在 `acp` 子命令及 `stream-json` 参数 | 真实会话、ACP 权限限制、只读复核、停止与登录能力均未完成 Windows 实测 |
+| DeepSeek Harness / Windows | 预期命令 `dsh`（`dsh --profile acp`） | 探测器如实报告本机未安装（`installed: false`，退出码保持诊断语义） | 本机 PATH 与常见安装目录无 `dsh` CLI（仅见桌面端更新器/运行时目录），无法执行 CLI 实测 |
+| v0.1.0 首版发布门禁 | Windows + Node.js v24.22.3 + Git 2.56.1.windows.1 | `check-prerequisites`、`typecheck`、`build`、54/54 单元测试、`test:browser`、`doctor`（含 Codex/Antigravity 只读握手与 `--require-ready` 退出码 2）、零依赖打包与含中文空格目录 `install.cmd` 冷启动/二次重启全部通过 | 三家原生生产派单仍保持禁用（`dispatchReady: false`），不将握手与夹具验证记为真实工具就绪 |
 
-受限测试环境不能写入 Codex 正常数据目录的 SQLite 状态文件，故 app-server 初次启动退出。允许该正常写入后，初始化握手成功。这不是模型执行成功，也不能证明其他电脑上的登录与权限可用。没有通过更换账号目录、关闭 TLS 或改成全部允许来绕过问题。
-
-`npm run doctor` 每次根据本机重新探测，只将安装和版本检查标为已验证；不会把本页历史记录自动应用到另一台机器。`npm run doctor -- --codex-handshake` 可选择额外初始化 Codex 协议，仍不会调用模型、创建线程、改变审批策略或访问已有会话。初始化会使用原生工具自己的正常配置及状态目录。
+`npm run doctor`（Windows PowerShell 中用 `npm.cmd run doctor`）每次根据本机重新探测，只将安装和版本检查标为已验证；不会把本页历史记录自动应用到另一台机器。`--codex-handshake`（以及若支持时的 `--agy-handshake`）仅作只读协议初始化探测，仍不会调用模型、创建线程、改变审批策略或访问已有会话。初始化会使用原生工具自己的正常配置及状态目录。
 
 ## 已核对的 Codex 协议
 
-来源：当前安装的 CLI 执行 `codex app-server generate-ts --out <临时目录>` 生成的类型。命令在本次 Linux 环境执行成功。此版本为 alpha，不能据此宣布稳定 Windows 兼容。
+来源：在 Linux 环境执行 `codex app-server generate-ts --out <临时目录>` 生成的类型。不能据此直接宣布稳定 Windows 兼容。
 
 | 原生操作 | 当前类型中确认的形状 | 使用边界 |
 | --- | --- | --- |
@@ -40,10 +39,10 @@
 
 ## Windows 本地核对步骤
 
-在自行选择的项目目录中执行以下步骤，用于补齐 Windows 兼容性验证；这些步骤尚未在 Windows 上实测：
+在自行选择的项目目录中执行以下步骤，用于补齐 Windows 兼容性验证：
 
-1. 安装 README 锁定的 Node.js 版本，运行 `npm ci` 和 `npm run doctor`。各 agent 的登录沿用其官方流程；不要把密钥写入项目文件或上传公开 CI。
-2. 分别确认官方 CLI 版本、启动方式和实际可用模型。当前安全探测器不通过 `cmd.exe` 执行 `.cmd/.bat` 启动脚本；如果 PATH 只找到 npm 脚本，它会如实提示。需要原生 `.exe` 或后续经审查的 Node 入口支持，不能改用拼接命令的 `shell: true`。
+1. 安装 README 锁定的 Node.js 24（`winget install --id OpenJS.NodeJS.24`），运行 `npm.cmd ci` 和 `npm.cmd run doctor`。各 agent 的登录沿用其官方流程；不要把密钥写入项目文件或上传公开 CI。
+2. 分别确认官方 CLI 版本、启动方式和实际可用模型。当前安全探测器不通过 `cmd.exe` 执行 `.cmd/.bat` 启动脚本；如果 PATH 仅找到 npm 脚本，它会继续尝试同名后续 `.exe` 或如实提示。不能改用拼接命令的 `shell: true`。
 3. 对每家建立新的专用会话，在一个明确提交、可丢弃的测试 Git 项目中派发最小写文件任务。保存开始/接受证据、运行事件、原生终态、文件哈希和差异；没有这一步不能标记 submit/result 支持。
 4. 分别验证命令审批、文件审批和普通提问。拒绝必须生效，过期问题不能再次回答。Harness 的最小 `ask_user` 桥接仍需完成。
 5. 在原生执行层验证允许目录、目录外写入拒绝、只读复核拒绝写入，以及中文/空格路径。提示词中的限制不构成权限证明。
@@ -59,4 +58,4 @@
 
 默认 doctor 返回诊断结果；`npm run doctor -- --require-ready` 在真实接入未完成时返回退出码 2。`--json` 输出结构化结果。诊断不导出密钥、登录文件或工具的完整原始配置。
 
-官方参考链接沿用 [PROJECT_V0.1.md](PROJECT_V0.1.md) 第 5 节。Antigravity 和 Harness 的具体版本、扩展与 Windows 行为仍需对安装后的实际工具逐项确认。
+官方参考链接沿用 [PROJECT_V0.1.md](PROJECT_V0.1.md) 第 5 节。

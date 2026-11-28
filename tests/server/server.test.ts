@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { chmod, mkdtemp, mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { buildServer } from '../../apps/server/src/index.js';
@@ -10,12 +11,26 @@ import { Scheduler, type RuntimeAdapter } from '../../apps/server/src/scheduler.
 const host = '127.0.0.1:3210';
 const origin = `http://${host}`;
 const git = (cwd: string, ...args: string[]) => execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+async function freePort(): Promise<number> {
+  const reservation = createServer();
+  await new Promise<void>(resolve => reservation.listen(0, '127.0.0.1', resolve));
+  const address = reservation.address();
+  assert(address && typeof address === 'object');
+  const port = address.port;
+  await new Promise<void>(resolve => reservation.close(() => resolve()));
+  return port;
+}
 async function removeFixture(root: string) {
-  async function unlock(path: string) {
-    await chmod(path, 0o700);
-    for (const entry of await readdir(path, { withFileTypes: true })) if (entry.isDirectory()) await unlock(join(path, entry.name));
+  async function unlock(target: string) {
+    await chmod(target, 0o700).catch(() => undefined);
+    for (const entry of await readdir(target, { withFileTypes: true })) {
+      const full = join(target, entry.name);
+      if (entry.isDirectory()) await unlock(full);
+      else await chmod(full, 0o600).catch(() => undefined);
+    }
   }
-  await unlock(root); await rm(root, { recursive: true, force: true });
+  await unlock(root);
+  await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
 }
 async function fixture(runtimes?: Parameters<typeof buildServer>[0]['runtimes']) {
   const root = await mkdtemp(join(tmpdir(), 'acw-http-'));
@@ -117,19 +132,24 @@ test('injected fixture executes actual worktree, captures fixed artifacts, two r
 
 test('data directories cannot overlap agent projects; durable user changes survive service restart', async () => {
   const f = await fixture();
+  let reopened: Awaited<ReturnType<typeof buildServer>> | undefined;
+  let overlap: Awaited<ReturnType<typeof buildServer>> | undefined;
   try {
     await f.post('/api/control/pause', { paused: true });
     await f.app.close();
-    const reopened = await buildServer({ dataDir: join(f.root, 'data'), probe: async () => [] });
+    reopened = await buildServer({ dataDir: join(f.root, 'data'), probe: async () => [] });
     assert.equal(reopened.core.snapshot().paused, true);
-    await reopened.app.close();
-    const overlap = await buildServer({ dataDir: join(f.projectPath, '..app-data'), probe: async () => [] });
+    await reopened.app.close(); reopened = undefined;
+    overlap = await buildServer({ dataDir: join(f.projectPath, '..app-data'), probe: async () => [] });
     const session = await overlap.app.inject({ method: 'GET', url: '/api/session', headers: { host } });
     const response = await overlap.app.inject({ method: 'POST', url: '/api/projects', headers: { host, origin, cookie: String(session.headers['set-cookie']).split(';')[0], 'x-csrf-token': session.json().csrfToken }, payload: { name: '拒绝重叠', path: f.projectPath } });
     assert.equal(response.statusCode, 400);
     assert.equal(response.json().code, 'DATA_DIRECTORY_OVERLAP');
-    await overlap.app.close();
-  } finally { await rm(f.root, { recursive: true, force: true }); }
+  } finally {
+    await reopened?.app.close().catch(() => undefined);
+    await overlap?.app.close().catch(() => undefined);
+    await removeFixture(f.root);
+  }
 });
 
 test('duplicate native questions and approvals share pending answers and replay the recorded answer', async () => {
@@ -238,7 +258,7 @@ test('re-enabling an employee resumes its queued work without requiring an unrel
 
 test('SSE resumes after a persisted sequence and active streams close with the server', { timeout: 10_000 }, async () => {
   const root = await mkdtemp(join(tmpdir(), 'acw-sse-'));
-  const port = 20_000 + process.pid % 10_000;
+  const port = await freePort();
   const server = await buildServer({ dataDir: root, port, probe: async () => [] });
   const abort = new AbortController();
   let closed = false;
@@ -285,4 +305,93 @@ test('stop returns persisted stopping intent even when native cancellation does 
     complete(); await f.scheduler.idle();
     assert.equal(f.core.snapshot().runs[0].status, 'stopped');
   } finally { complete(); await f.cleanup(); }
+});
+
+test('POST /api/runs/:id/reconcile resolves unverified runs with user confirmation and rejects invalid states', async () => {
+  const f = await fixture();
+  try {
+    const project = (await f.post('/api/projects', { name: '恢复核对', path: f.projectPath })).json();
+    const task = (await f.post('/api/tasks', { requestId: 'rec-task', projectId: project.id, title: '核对任务', goal: '验证核对路由', criteria: '允许人工确认停止或失败', ownerId: 'codex-implementer' })).json();
+    const run = f.core.enqueueTask({ requestId: 'rec-start', taskId: task.id, expectedVersion: task.version, workspacePath: join(f.dataDir, 'workspaces', 'rec-fixture') });
+    f.core.claimNext();
+    await f.app.close();
+
+    const reopened = await buildServer({ dataDir: f.dataDir, probe: async () => [] });
+    try {
+      const session = await reopened.app.inject({ method: 'GET', url: '/api/session', headers: { host } });
+      const headers = { host, origin, cookie: String(session.headers['set-cookie']).split(';')[0], 'x-csrf-token': session.json().csrfToken, 'content-type': 'application/json' };
+      assert.equal(reopened.core.getRun(run.id).status, 'unverified');
+      assert.equal(reopened.core.getTask(task.id).frozen, true);
+
+      const badStatus = await reopened.app.inject({ method: 'POST', url: `/api/runs/${run.id}/reconcile`, headers, payload: { status: 'succeeded', evidence: 'cannot bypass' } });
+      assert.equal(badStatus.statusCode, 400);
+      const emptyEvidence = await reopened.app.inject({ method: 'POST', url: `/api/runs/${run.id}/reconcile`, headers, payload: { status: 'stopped', evidence: '   ' } });
+      assert.equal(emptyEvidence.statusCode, 400);
+
+      const ok = await reopened.app.inject({ method: 'POST', url: `/api/runs/${run.id}/reconcile`, headers, payload: { status: 'stopped', evidence: '已在原生工具确认进程退出' } });
+      assert.equal(ok.statusCode, 200);
+      assert.equal(ok.json().status, 'stopped');
+      assert.match(ok.json().evidence, /^\[用户人工核对\] 已在原生工具确认进程退出$/);
+      assert.equal(reopened.core.getTask(task.id).frozen, false);
+
+      const duplicate = await reopened.app.inject({ method: 'POST', url: `/api/runs/${run.id}/reconcile`, headers, payload: { status: 'failed', evidence: '再次提交' } });
+      assert.equal(duplicate.statusCode, 409);
+      assert.equal(duplicate.json().code, 'NOT_UNVERIFIED');
+
+      const latestTask = reopened.core.getTask(task.id);
+      const rework = await reopened.app.inject({ method: 'POST', url: `/api/tasks/${task.id}/rework`, headers, payload: { requestId: 'rec-rework', version: latestTask.version } });
+      assert.equal(rework.statusCode, 200);
+      assert.equal(rework.json().flow, 2);
+    } finally { await reopened.app.close(); }
+  } finally { await removeFixture(f.root); }
+});
+
+test('GET /api/rules/export defaults to latest revisions and supports ?history=true', async () => {
+  const f = await fixture();
+  try {
+    const v1 = (await f.post('/api/rules', { scope: 'global', kind: 'rule', content: '第一版规则内容', confirmed: true })).json();
+    await f.post('/api/rules', { id: v1.id, expectedVersion: v1.version, scope: 'global', kind: 'rule', content: '第二版规则内容', confirmed: true });
+
+    const latestOnly = await f.app.inject({ method: 'GET', url: '/api/rules/export', headers: { host, cookie: f.cookie } });
+    assert.equal(latestOnly.statusCode, 200);
+    assert.match(latestOnly.body, /第二版规则内容/);
+    assert.doesNotMatch(latestOnly.body, /第一版规则内容/);
+
+    const fullHistory = await f.app.inject({ method: 'GET', url: '/api/rules/export?history=true', headers: { host, cookie: f.cookie } });
+    assert.equal(fullHistory.statusCode, 200);
+    assert.match(fullHistory.body, /第一版规则内容/);
+    assert.match(fullHistory.body, /第二版规则内容/);
+  } finally { await f.cleanup(); }
+});
+
+test('a real child process holding the instance lock blocks a second server until it exits', { timeout: 10_000 }, async () => {
+  const root = await mkdtemp(join(tmpdir(), 'acw-lock-'));
+  const script = `
+    import { acquireInstanceLock } from './apps/server/src/instance-lock.ts';
+    const release = acquireInstanceLock(process.argv[1]);
+    process.stdout.write('LOCKED\\n');
+    process.stdin.resume();
+    process.stdin.on('end', () => { release(); process.exit(0); });
+  `;
+  const child = spawn(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', script, root], {
+    cwd: process.cwd(),
+    stdio: ['pipe', 'pipe', 'pipe'],
+    windowsHide: true,
+  });
+  try {
+    await new Promise<void>((resolve, reject) => {
+      let out = '';
+      child.stdout.on('data', chunk => { out += String(chunk); if (out.includes('LOCKED')) resolve(); });
+      child.once('error', reject);
+      child.once('exit', code => reject(new Error(`Lock holder exited early with ${code}`)));
+    });
+    await assert.rejects(buildServer({ dataDir: root, port: await freePort(), probe: async () => [] }), (error: unknown) => (error as { code: string }).code === 'INSTANCE_RUNNING');
+    child.stdin.end();
+    await new Promise<void>(resolve => child.once('exit', () => resolve()));
+    const server = await buildServer({ dataDir: root, port: await freePort(), probe: async () => [] });
+    await server.app.close();
+  } finally {
+    child.kill();
+    await removeFixture(root);
+  }
 });

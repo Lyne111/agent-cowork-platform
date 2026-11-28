@@ -1,8 +1,11 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { copyFile, mkdtemp, mkdir, realpath, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { delimiter, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { once } from 'node:events';
-import { StdioJsonRpcTransport, JsonRpcFailure, initializeCodex, probeProvider, assertDispatchReady } from '../../packages/adapters/src/index.js';
+import { StdioJsonRpcTransport, JsonRpcFailure, initializeCodex, initializeAntigravity, probeAntigravityHandshake, probeProvider, resolveExecutable, assertDispatchReady } from '../../packages/adapters/src/index.js';
 
 const fixture = fileURLToPath(new URL('./fixtures/rpc-provider.mjs', import.meta.url));
 function client() { return new StdioJsonRpcTransport({ executable: process.execPath, args: [fixture], cwd: process.cwd(), timeoutMs: 1_000 }); }
@@ -79,4 +82,59 @@ test('finding a native executable and its version never confirms authentication 
   assert.equal(probe.capabilities.authentication.state, 'unverified');
   assert.equal(probe.dispatchReady, false);
   assert.throws(() => assertDispatchReady(probe, 'review'), /暂不能派单/);
+});
+
+test('handles CRLF-delimited JSON-RPC frames', async t => {
+  const rpc = client(); t.after(() => rpc.close());
+  assert.deepEqual(await rpc.request('crlf', { ok: true, label: '换行' }), { ok: true, label: '换行' });
+});
+
+test('Antigravity ACP initialization helper and missing-CLI handshake probe stay read-only', async t => {
+  const rpc = client(); t.after(() => rpc.close());
+  assert.deepEqual(await initializeAntigravity(rpc), {
+    protocolInitialized: true,
+    protocolVersion: 1,
+    agentName: 'Antigravity ACP Server',
+    agentVersion: '1.5.18',
+  });
+  const missing = await probeAntigravityHandshake({ command: '/not-installed-agy-cli' });
+  assert.equal(missing.state, 'unsupported');
+  assert.equal(missing.reason, 'not_installed');
+});
+
+test('probeProvider handles executable paths with spaces and prefers native binary over Windows script shim', async () => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'acw-cli-probe-')));
+  const originalPath = process.env.PATH;
+  try {
+    const binWithSpaces = join(root, 'cli with spaces');
+    await mkdir(binWithSpaces, { recursive: true });
+    const exeName = process.platform === 'win32' ? 'custom-tool.exe' : 'custom-tool';
+    const copiedExe = join(binWithSpaces, exeName);
+    await copyFile(process.execPath, copiedExe);
+    const directProbe = await probeProvider('codex', { command: copiedExe });
+    assert.equal(directProbe.installed, true);
+    assert.equal(directProbe.version, process.version.slice(1));
+    assert.equal(directProbe.dispatchReady, false);
+
+    if (process.platform === 'win32') {
+      const shimDir = join(root, 'shim dir');
+      await mkdir(shimDir, { recursive: true });
+      const shimPath = join(shimDir, 'custom-tool.cmd');
+      await writeFile(shimPath, '@echo off\r\necho 9.9.9\r\n');
+      process.env.PATH = [shimDir, binWithSpaces, originalPath ?? ''].join(delimiter);
+      assert.equal(await resolveExecutable('custom-tool'), copiedExe);
+      const probed = await probeProvider('codex', { command: 'custom-tool' });
+      assert.equal(probed.installed, true);
+      assert.equal(probed.version, process.version.slice(1));
+      assert.ok(probed.issues.some(issue => issue.includes('已跳过 PATH 中靠前的脚本封装')));
+
+      const shimOnly = await probeProvider('codex', { command: shimPath });
+      assert.equal(shimOnly.installed, true);
+      assert.equal(shimOnly.version, null);
+      assert.ok(shimOnly.issues.some(issue => issue.includes('.cmd/.bat')));
+    }
+  } finally {
+    process.env.PATH = originalPath;
+    await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
 });
