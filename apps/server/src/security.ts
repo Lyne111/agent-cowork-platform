@@ -1,6 +1,6 @@
-import { randomBytes, timingSafeEqual } from 'node:crypto';
-import type { FastifyInstance } from 'fastify';
-import { HttpError } from './validation.js';
+import { randomBytes, randomInt, timingSafeEqual } from 'node:crypto';
+import type { FastifyInstance, FastifyRequest } from 'fastify';
+import { HttpError, object } from './validation.js';
 
 function same(a: string | undefined, b: string): boolean {
   if (typeof a !== 'string') return false;
@@ -9,10 +9,23 @@ function same(a: string | undefined, b: string): boolean {
 }
 
 export function installSecurity(app: FastifyInstance, port: number) {
-  const session = randomBytes(32).toString('hex');
-  const csrfToken = randomBytes(32).toString('hex');
+  const users = new Map<string, string>();
+  let pending: { code: string; expires: number; attempts: number } | undefined;
   const hosts = new Set([`127.0.0.1:${port}`, `localhost:${port}`]);
-  const origins = new Set([...hosts].map(host => `http://${host}`));
+
+  // Held only by the process that started the service (desktop main, terminal or parent IPC).
+  function issuePairingCode(): string {
+    const code = randomInt(100_000_000).toString().padStart(8, '0');
+    pending = { code, expires: Date.now() + 5 * 60_000, attempts: 5 };
+    return code;
+  }
+
+  function userCsrf(request: FastifyRequest): string {
+    const token = request.headers.authorization?.match(/^Bearer ([0-9a-f]{64})$/)?.[1];
+    const csrf = token && users.get(token);
+    if (!csrf) throw new HttpError('UNAUTHENTICATED', '请通过工作台启动入口配对。', 401);
+    return csrf;
+  }
 
   app.addHook('onRequest', async (request, reply) => {
     reply.header('X-Content-Type-Options', 'nosniff');
@@ -22,24 +35,35 @@ export function installSecurity(app: FastifyInstance, port: number) {
     if (!hosts.has(request.headers.host ?? '')) throw new HttpError('INVALID_HOST', '只允许通过本机地址访问。', 403);
     const origin = request.headers.origin;
     const fetchSite = request.headers['sec-fetch-site'];
-    if (origin && !origins.has(origin)) throw new HttpError('INVALID_ORIGIN', '不允许来自其他网站的请求。', 403);
+    const expectedOrigin = `http://${request.headers.host}`;
+    if (origin && origin !== expectedOrigin) throw new HttpError('INVALID_ORIGIN', '不允许来自其他网站的请求。', 403);
     if (fetchSite === 'cross-site' || fetchSite === 'same-site') throw new HttpError('CROSS_SITE_REQUEST', '不允许跨站请求。', 403);
-    if (!request.url.startsWith('/api/')) return;
+    const route = request.routeOptions.url;
+    if (!route?.startsWith('/api/')) return;
     reply.header('Cache-Control', 'no-store');
-    if (request.method === 'GET' && request.url.split('?')[0] === '/api/session') return;
-    const cookies = request.headers.cookie?.split(';').map(item => item.trim()) ?? [];
-    const cookie = cookies.find(item => item.startsWith('acw_session='))?.slice('acw_session='.length);
-    if (!same(cookie, session)) throw new HttpError('UNAUTHENTICATED', '请重新打开本地工作台。', 401);
+    const pairing = route === '/api/session/pair' && request.method === 'POST';
+    const csrf = pairing ? undefined : userCsrf(request);
     if (!['GET', 'HEAD'].includes(request.method)) {
-      if (!origin || !origins.has(origin)) throw new HttpError('INVALID_ORIGIN', '写操作需要本机页面来源。', 403);
+      if (origin !== expectedOrigin) throw new HttpError('INVALID_ORIGIN', '写操作需要本机页面来源。', 403);
       const token = request.headers['x-csrf-token'];
-      if (Array.isArray(token) || !same(token, csrfToken)) throw new HttpError('INVALID_CSRF', '请求已失效，请刷新页面后重试。', 403);
+      if (csrf && (Array.isArray(token) || !same(token, csrf))) throw new HttpError('INVALID_CSRF', '请求已失效，请刷新页面后重试。', 403);
       if (request.headers['content-type']?.split(';')[0] !== 'application/json') throw new HttpError('INVALID_CONTENT_TYPE', '写操作必须使用 application/json。', 415);
     }
   });
 
-  app.get('/api/session', async (_request, reply) => {
-    reply.header('Set-Cookie', `acw_session=${session}; HttpOnly; SameSite=Strict; Path=/`);
-    return { csrfToken };
+  app.get('/api/session', async request => ({ csrfToken: userCsrf(request) }));
+  app.post('/api/session/pair', async request => {
+    const { code } = object(request.body, ['code']);
+    if (!pending || Date.now() >= pending.expires || typeof code !== 'string' || !same(code, pending.code)) {
+      if (pending && (--pending.attempts <= 0 || Date.now() >= pending.expires)) pending = undefined;
+      throw new HttpError('PAIRING_FAILED', '配对码无效或已过期。请从启动入口获取新码。', 403);
+    }
+    pending = undefined;
+    const token = randomBytes(32).toString('hex');
+    const csrfToken = randomBytes(32).toString('hex');
+    users.set(token, csrfToken);
+    return { token, csrfToken };
   });
+  app.addHook('onClose', async () => { pending = undefined; users.clear(); });
+  return issuePairingCode;
 }

@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync, spawn } from 'node:child_process';
+import { execFileSync, fork, spawn } from 'node:child_process';
+import { once } from 'node:events';
 import { chmod, mkdtemp, mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -33,6 +34,46 @@ async function removeFixture(root: string) {
   await unlock(root);
   await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
 }
+async function pairHeaders(server: Awaited<ReturnType<typeof buildServer>>, address = host) {
+  const base = { host: address, origin: `http://${address}`, 'content-type': 'application/json' };
+  const response = await server.app.inject({ method: 'POST', url: '/api/session/pair', headers: base, payload: { code: server.issuePairingCode() } });
+  assert.equal(response.statusCode, 200);
+  const { token, csrfToken } = response.json();
+  return { ...base, authorization: `Bearer ${token}`, 'x-csrf-token': csrfToken as string };
+}
+
+test('headless CLI pairs through its parent IPC channel and keeps codes out of redirected logs', { timeout: 25_000 }, async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'acw-private-launch-'));
+  const port = await freePort();
+  const origin = `http://127.0.0.1:${port}`;
+  const child = fork('apps/server/src/main.ts', ['--pairing-ipc'], {
+    execArgv: ['--import', 'tsx'], stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
+    env: { ...process.env, AGENT_COWORK_DATA_DIR: dir, AGENT_COWORK_PORT: String(port) },
+  });
+  let output = '';
+  child.stdout!.on('data', chunk => { output += chunk; });
+  child.stderr!.on('data', chunk => { output += chunk; });
+  const closed = once(child, 'close');
+  async function readCode() {
+    const [message] = await once(child, 'message', { signal: AbortSignal.timeout(10_000) });
+    assert.equal(message.type, 'pairing-code');
+    assert.equal(typeof message.code === 'string' && /^\d{8}$/.test(message.code), true);
+    return message.code as string;
+  }
+  try {
+    const first = await readCode();
+    const next = readCode();
+    child.send({ type: 'request-pairing-code' });
+    const code = await next;
+    const response = await fetch(`${origin}/api/session/pair`, { method: 'POST', headers: { origin, 'content-type': 'application/json' }, body: JSON.stringify({ code }) });
+    assert.equal(response.status, 200);
+    assert.equal(output.includes(first) || output.includes(code), false);
+  } finally {
+    child.kill('SIGTERM');
+    await closed;
+    await removeFixture(dir);
+  }
+});
 async function fixture(runtimes?: Parameters<typeof buildServer>[0]['runtimes']) {
   const root = await mkdtemp(join(tmpdir(), 'acw-http-'));
   const projectPath = join(root, '中文 project');
@@ -41,12 +82,9 @@ async function fixture(runtimes?: Parameters<typeof buildServer>[0]['runtimes'])
   await writeFile(join(projectPath, 'README.md'), 'Committed baseline\n');
   git(projectPath, 'add', '.'); git(projectPath, 'commit', '-m', 'baseline');
   const server = await buildServer({ dataDir: join(root, 'data'), probe: async () => [], runtimes });
-  const session = await server.app.inject({ method: 'GET', url: '/api/session', headers: { host } });
-  const cookie = String(session.headers['set-cookie']).split(';')[0];
-  const csrf = session.json().csrfToken;
-  const headers = { host, origin, cookie, 'x-csrf-token': csrf, 'content-type': 'application/json' };
+  const headers = await pairHeaders(server);
   const post = (url: string, payload: Record<string, unknown>) => server.app.inject({ method: 'POST', url, headers, payload });
-  return { ...server, root, projectPath, cookie, csrf, headers, post, async cleanup() { await server.app.close(); await removeFixture(root); } };
+  return { ...server, root, projectPath, headers, post, async cleanup() { await server.app.close(); await removeFixture(root); } };
 }
 
 // Recreate v0.2.0's durable checkpoint after artifact registration, before any review was queued.
@@ -210,11 +248,11 @@ test('API protects session bootstrap, Host, Origin, CSRF and malformed tokens', 
     for (const headers of [{ host: 'evil.example:3210' }, { host, origin: 'https://evil.example' }, { host, 'sec-fetch-site': 'cross-site' }]) {
       assert.equal((await f.app.inject({ method: 'GET', url: '/api/session', headers })).statusCode, 403);
     }
-    const malformedCookie = await f.app.inject({ method: 'GET', url: '/api/state', headers: { host, cookie: `acw_session=${'你'.repeat(64)}` } });
-    assert.equal(malformedCookie.statusCode, 401);
+    const malformedToken = await f.app.inject({ method: 'GET', url: '/api/state', headers: { host, authorization: `Bearer ${'你'.repeat(64)}` } });
+    assert.equal(malformedToken.statusCode, 401);
     const malformedCsrf = await f.app.inject({ method: 'POST', url: '/api/control/pause', headers: { ...f.headers, 'x-csrf-token': '你'.repeat(64) }, payload: { paused: true } });
     assert.equal(malformedCsrf.statusCode, 403);
-    const noOrigin = await f.app.inject({ method: 'POST', url: '/api/control/pause', headers: { host, cookie: f.cookie, 'x-csrf-token': f.csrf }, payload: { paused: true } });
+    const noOrigin = await f.app.inject({ method: 'POST', url: '/api/control/pause', headers: { host, authorization: f.headers.authorization, 'x-csrf-token': f.headers['x-csrf-token'] }, payload: { paused: true } });
     assert.equal(noOrigin.statusCode, 403);
     assert.equal((await f.post('/api/control/pause', { paused: true, actor: 'agent' })).statusCode, 400);
     assert.equal((await f.post('/api/control/pause', { paused: true })).statusCode, 200);
@@ -272,7 +310,7 @@ test('injected fixture executes actual worktree, captures fixed artifacts, two r
     assert.equal(finished.status, 'awaiting_acceptance', JSON.stringify(state.events));
     assert.equal(state.artifacts.length, 1); assert.equal(state.reviews.length, 2);
     assert.equal(git(f.projectPath, 'status', '--porcelain'), '');
-    const downloaded = await f.app.inject({ method: 'GET', url: `/api/artifacts/${finished.artifactId}/file?path=result.txt`, headers: { host, cookie: f.cookie } });
+    const downloaded = await f.app.inject({ method: 'GET', url: `/api/artifacts/${finished.artifactId}/file?path=result.txt`, headers: f.headers });
     assert.equal(downloaded.statusCode, 200); assert.equal(downloaded.body, '可检查的成果\n');
     const stale = await f.post(`/api/tasks/${task.id}/accept`, { requestId: 'bad-accept', version: task.version, artifactId: finished.artifactId });
     assert.equal(stale.statusCode, 409);
@@ -295,8 +333,7 @@ test('data directories cannot overlap agent projects; durable user changes survi
     assert.equal(reopened.core.snapshot().paused, true);
     await reopened.app.close(); reopened = undefined;
     overlap = await buildServer({ dataDir: join(f.projectPath, '..app-data'), probe: async () => [] });
-    const session = await overlap.app.inject({ method: 'GET', url: '/api/session', headers: { host } });
-    const response = await overlap.app.inject({ method: 'POST', url: '/api/projects', headers: { host, origin, cookie: String(session.headers['set-cookie']).split(';')[0], 'x-csrf-token': session.json().csrfToken }, payload: { name: '拒绝重叠', path: f.projectPath } });
+    const response = await overlap.app.inject({ method: 'POST', url: '/api/projects', headers: await pairHeaders(overlap), payload: { name: '拒绝重叠', path: f.projectPath } });
     assert.equal(response.statusCode, 400);
     assert.equal(response.json().code, 'DATA_DIRECTORY_OVERLAP');
   } finally {
@@ -422,9 +459,8 @@ test('SSE resumes after a persisted sequence and active streams close with the s
     const previous = server.core.eventsAfter(0).at(-1)!;
     const next = server.core.comment(task.id, '下一条持久事件');
     await server.app.listen({ host: '127.0.0.1', port });
-    const session = await fetch(`http://127.0.0.1:${port}/api/session`);
-    const cookie = session.headers.get('set-cookie')!.split(';')[0]; await session.json();
-    const response = await fetch(`http://127.0.0.1:${port}/api/events`, { headers: { cookie, 'Last-Event-ID': String(previous.seq) }, signal: abort.signal });
+    const auth = await pairHeaders(server, `127.0.0.1:${port}`);
+    const response = await fetch(`http://127.0.0.1:${port}/api/events`, { headers: { authorization: auth.authorization, 'Last-Event-ID': String(previous.seq) }, signal: abort.signal });
     assert.equal(response.status, 200);
     const reader = response.body!.getReader(); const decoder = new TextDecoder(); let data = '';
     while (!data.includes('event: change')) {
@@ -479,8 +515,7 @@ test('POST /api/runs/:id/reconcile resolves unverified runs with user confirmati
 
     const reopened = await buildServer({ dataDir: f.dataDir, probe: async () => [] });
     try {
-      const session = await reopened.app.inject({ method: 'GET', url: '/api/session', headers: { host } });
-      const headers = { host, origin, cookie: String(session.headers['set-cookie']).split(';')[0], 'x-csrf-token': session.json().csrfToken, 'content-type': 'application/json' };
+      const headers = await pairHeaders(reopened);
       assert.equal(reopened.core.getRun(run.id).status, 'unverified');
       assert.equal(reopened.core.getTask(task.id).frozen, true);
 
@@ -513,12 +548,12 @@ test('GET /api/rules/export defaults to latest revisions and supports ?history=t
     const v1 = (await f.post('/api/rules', { scope: 'global', kind: 'rule', content: '第一版规则内容', confirmed: true })).json();
     await f.post('/api/rules', { id: v1.id, expectedVersion: v1.version, scope: 'global', kind: 'rule', content: '第二版规则内容', confirmed: true });
 
-    const latestOnly = await f.app.inject({ method: 'GET', url: '/api/rules/export', headers: { host, cookie: f.cookie } });
+    const latestOnly = await f.app.inject({ method: 'GET', url: '/api/rules/export', headers: f.headers });
     assert.equal(latestOnly.statusCode, 200);
     assert.match(latestOnly.body, /第二版规则内容/);
     assert.doesNotMatch(latestOnly.body, /第一版规则内容/);
 
-    const fullHistory = await f.app.inject({ method: 'GET', url: '/api/rules/export?history=true', headers: { host, cookie: f.cookie } });
+    const fullHistory = await f.app.inject({ method: 'GET', url: '/api/rules/export?history=true', headers: f.headers });
     assert.equal(fullHistory.statusCode, 200);
     assert.match(fullHistory.body, /第一版规则内容/);
     assert.match(fullHistory.body, /第二版规则内容/);

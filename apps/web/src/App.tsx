@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import type { RoleProfile, RuleRevision, Task, TaskStatus } from '../../../packages/protocol/src/index.js';
-import { initializeSession, request, type AppState, type Connection } from './api.js';
+import { apiFetch, request, subscribeToChanges, type AppState, type Connection } from './api.js';
 import { ProjectForm, ProfileForm, RuleForm, TaskForm, ReworkForm, type Mutate } from './forms.js';
 import { AcceptanceForm, TaskDetail } from './TaskDetail.js';
 import { downloadText, Empty, Icon, kindLabels, Modal, providerLabels, roleLabels, scopeLabels, Status, taskLabels, time } from './ui.js';
@@ -27,11 +27,7 @@ function ProjectPage({ state, busy, mutate, open, onError }: { state: AppState; 
   const latestRules = Object.values(state.rules.reduce<Record<string, RuleRevision>>((all, rule) => { if (!all[rule.id] || all[rule.id].version < rule.version) all[rule.id] = rule; return all; }, {}));
   async function exportRules() {
     try {
-      const response = await fetch('/api/rules/export', { credentials: 'same-origin' });
-      if (!response.ok) {
-        const payload = await response.json().catch(() => ({}));
-        throw new Error(payload.error || `导出规则失败（${response.status}）`);
-      }
+      const response = await apiFetch('/api/rules/export');
       const content = await response.text();
       downloadText('agent-cowork-rules.md', content);
     } catch (caught) {
@@ -70,15 +66,30 @@ export function App() {
   const [error, setError] = useState(''); const [notice, setNotice] = useState(''); const [busy, setBusy] = useState(false); const [online, setOnline] = useState(false); const [loading, setLoading] = useState(true);
   const refresh = useCallback(async () => { const latest = await request<AppState>('/api/state'); setState(latest); return latest; }, []);
   useEffect(() => {
-    let disposed = false; let source: EventSource | undefined; let timer: ReturnType<typeof setTimeout> | undefined;
+    let disposed = false;
+    let disconnect: (() => void) | undefined;
+    let timer: ReturnType<typeof setTimeout> | undefined;
     async function connect() {
-      try { await initializeSession(); if (disposed) return; await refresh(); if (disposed) return; setError(''); setOnline(true);
-        source = new EventSource('/api/events'); source.onopen = () => setOnline(true); source.onerror = () => setOnline(false);
-        source.addEventListener('change', () => { if (timer) clearTimeout(timer); timer = setTimeout(() => void refresh().catch((caught) => setError(caught.message)), 120); });
-      } catch (caught) { if (!disposed) setError(caught instanceof Error ? caught.message : '连接本地服务失败'); } finally { if (!disposed) setLoading(false); }
+      try {
+        const latest = await refresh();
+        if (disposed) return;
+        setError('');
+        const scheduleRefresh = () => {
+          if (timer !== undefined) return;
+          timer = setTimeout(() => {
+            timer = undefined;
+            void refresh().catch(caught => setError(caught.message));
+          }, 120);
+        };
+        disconnect = subscribeToChanges(latest.events.at(-1)?.seq ?? 0, scheduleRefresh, setOnline);
+      } catch (caught) {
+        if (!disposed) setError(caught instanceof Error ? caught.message : '连接本地服务失败');
+      } finally { if (!disposed) setLoading(false); }
     }
-    void connect(); const updatePage = () => setPage(currentPage()); window.addEventListener('hashchange', updatePage);
-    return () => { disposed = true; source?.close(); if (timer) clearTimeout(timer); window.removeEventListener('hashchange', updatePage); };
+    void connect();
+    const updatePage = () => setPage(currentPage());
+    window.addEventListener('hashchange', updatePage);
+    return () => { disposed = true; disconnect?.(); clearTimeout(timer); window.removeEventListener('hashchange', updatePage); };
   }, [refresh]);
   useEffect(() => { if (!notice) return; const timer = setTimeout(() => setNotice(''), 4500); return () => clearTimeout(timer); }, [notice]);
   const mutate: Mutate = async (path, body, success = '操作已保存') => {

@@ -50,7 +50,7 @@ export async function buildServer(options: ServerOptions) {
     const status = typeof e.statusCode === 'number' && e.statusCode >= 400 && e.statusCode < 600 ? e.statusCode : 500;
     reply.status(status).send({ error: status === 500 ? '服务内部错误，请查看执行记录并重试。' : (e.message || '请求失败。'), code: e.code || 'INTERNAL_ERROR' });
   });
-  installSecurity(app, port);
+  const issuePairingCode = installSecurity(app, port);
 
   app.get('/api/state', async () => ({ ...core.snapshot(), connections, dataDir }));
   app.post('/api/connections/probe', async request => {
@@ -231,5 +231,5 @@ export async function buildServer(options: ServerOptions) {
     finally { try { core.close(); } finally { releaseLock(); } }
   });
   scheduler.kick();
-  return { app, core, scheduler, dataDir };
+  return { app, core, scheduler, dataDir, issuePairingCode };
 }

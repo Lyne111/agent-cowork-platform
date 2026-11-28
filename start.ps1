@@ -39,8 +39,9 @@ if (-not $Reinstall -and $hasDeps -and $hasDist) {
     Invoke-NpmCmd -Arguments @('ci') -FailureMessage '依赖安装失败'
 }
 
-if (-not $Reinstall -and $hasDist) {
-    Write-Host '[2/4] 前端构建产物已存在，跳过重复构建（如需强制重构建请传入 -Reinstall）。'
+$supportsPairing = $hasDist -and (Select-String -LiteralPath 'apps\web\dist\index.html' -SimpleMatch 'user-pairing-v1' -Quiet)
+if (-not $Reinstall -and $supportsPairing) {
+    Write-Host '[2/4] 已有支持当前配对方式的前端，跳过重复构建。'
 } else {
     Write-Host '[2/4] 正在构建应用 (npm.cmd run build)...'
     Invoke-NpmCmd -Arguments @('run', 'build') -FailureMessage '应用构建失败'
@@ -50,7 +51,7 @@ Write-Host '[3/4] 正在检查本机 AI 工具与环境 (npm.cmd run doctor)...'
 Invoke-NpmCmd -Arguments @('run', 'doctor') -FailureMessage 'AI 工具诊断失败'
 
 Write-Host '[4/4] 正在启动本地服务...'
-Write-Host '本地访问地址: http://127.0.0.1:3210'
-Write-Host '使用期间请保持窗口开启，按 Ctrl+C 停止服务。'
+Write-Host '请打开服务即将显示的本机地址，输入此窗口中的一次性配对码。'
+Write-Host '使用期间请保持窗口打开。按回车可获取新码，按 Ctrl+C 停止服务。'
 Invoke-NpmCmd -Arguments @('start') -FailureMessage '服务启动或运行异常退出'
 exit 0

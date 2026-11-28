@@ -1,8 +1,8 @@
 import { useMemo, useState, type FormEvent } from 'react';
 import type { Artifact, Question, Run, Task } from '../../../packages/protocol/src/index.js';
-import { requestIdFor, type AppState } from './api.js';
+import { apiFetch, requestIdFor, type AppState } from './api.js';
 import type { Mutate } from './forms.js';
-import { Empty, Field, Icon, providerLabels, sourceLabels, Status, time } from './ui.js';
+import { downloadBlob, Empty, Field, Icon, providerLabels, sourceLabels, Status, time } from './ui.js';
 
 const LARGE_DIFF_BYTES = 100 * 1024;
 const LARGE_DIFF_LINES = 1500;
@@ -93,11 +93,19 @@ function ArtifactCard({ artifact, current }: { artifact: Artifact; current: bool
     }
   }
 
+  const fileUrl = (path: string) => `/api/artifacts/${encodeURIComponent(artifact.id)}/file?path=${encodeURIComponent(path)}`;
+  async function downloadFile(path: string) {
+    setError('');
+    try {
+      const response = await apiFetch(fileUrl(path));
+      downloadBlob(path.split('/').at(-1)!, await response.blob());
+    }
+    catch (cause) { setError(cause instanceof Error ? cause.message : '下载成果失败'); }
+  }
   async function openFile(path: string) {
     setLoading(true); setError('');
     try {
-      const response = await fetch(`/api/artifacts/${encodeURIComponent(artifact.id)}/file?path=${encodeURIComponent(path)}`, { credentials: 'same-origin' });
-      if (!response.ok) { const result = await response.json().catch(() => ({})); throw new Error(result.error || '无法读取成果文件'); }
+      const response = await apiFetch(fileUrl(path));
       const content = new Uint8Array(await response.arrayBuffer());
       if (content.length > 1024 * 1024) throw new Error('此文件超过 1 MB，请下载后查看。');
       if (content.includes(0)) throw new Error('此文件为二进制内容，请下载后查看。');
@@ -124,7 +132,7 @@ function ArtifactCard({ artifact, current }: { artifact: Artifact; current: bool
           {diffMode === 'preview' && <pre className="code-preview">{diffStats.preview}{'\n\n'}…（仅显示前 {DIFF_PREVIEW_LINES} 行，完整内容共 {diffStats.lines.toLocaleString()} 行）</pre>}
           {diffMode === 'full' && <pre className="code-preview">{artifact.diff}</pre>}
         </>)}
-    <details><summary>文件清单</summary><ul className="file-list">{artifact.files.map((file) => <li key={file.path}><button className="text-button file-name" disabled={loading} onClick={() => void openFile(file.path)}>{file.path}</button><small>{file.size.toLocaleString()} B</small><a className="icon-button" aria-label={`下载 ${file.path}`} href={`/api/artifacts/${encodeURIComponent(artifact.id)}/file?path=${encodeURIComponent(file.path)}`} download><Icon name="download" size={15} /></a></li>)}</ul></details>
+    <details><summary>文件清单</summary><ul className="file-list">{artifact.files.map((file) => <li key={file.path}><button className="text-button file-name" disabled={loading} onClick={() => void openFile(file.path)}>{file.path}</button><small>{file.size.toLocaleString()} B</small><button type="button" className="icon-button" aria-label={`下载 ${file.path}`} onClick={() => void downloadFile(file.path)}><Icon name="download" size={15} /></button></li>)}</ul></details>
     {error && <p className="inline-error" role="alert">{error}</p>}{preview && <div><div className="row-between"><strong>{preview.path}</strong><button className="text-button" onClick={() => setPreview(null)}>关闭预览</button></div><pre className="code-preview">{preview.text}</pre></div>}
   </article>;
 }

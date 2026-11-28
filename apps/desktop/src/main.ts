@@ -1,4 +1,4 @@
-import { app, BrowserWindow, dialog, ipcMain, Menu, shell, type MenuItemConstructorOptions } from 'electron';
+import { app, BrowserWindow, dialog, ipcMain, Menu, shell, type IpcMainInvokeEvent, type MenuItemConstructorOptions } from 'electron';
 import { existsSync } from 'node:fs';
 import { createServer, type AddressInfo } from 'node:net';
 import { dirname, join, resolve } from 'node:path';
@@ -107,7 +107,7 @@ async function resolveLoopbackPort(preferredPort: number): Promise<number> {
 function resolveWebDir(): string {
   return app.isPackaged
     ? join(process.resourcesPath, 'web-dist')
-    : join(app.getAppPath(), 'apps', 'web', 'dist');
+    : resolve(dirname(fileURLToPath(import.meta.url)), '../../web/dist');
 }
 
 function resolveDataDir(): string {
@@ -200,8 +200,7 @@ function createMainWindow(): BrowserWindow {
   });
 
   win.webContents.on('will-navigate', (event, url) => {
-    if (url.startsWith('data:text/html')) return;
-    if (serverOrigin && url.startsWith(serverOrigin)) return;
+    if (isWorkbenchUrl(url)) return;
     event.preventDefault();
     try {
       const parsed = new URL(url);
@@ -260,20 +259,38 @@ async function closeEmbeddedServer(): Promise<void> {
 }
 
 function registerIpcHandlers(): void {
-  ipcMain.handle('dialog:selectDirectory', async () => {
-    const targetWindow = mainWindow && !mainWindow.isDestroyed() ? mainWindow : undefined;
+  ipcMain.handle('session:pair', event => {
+    requireWorkbenchWindow(event);
+    if (!activeServer) throw new Error('工作台服务尚未就绪。');
+    return activeServer.issuePairingCode();
+  });
+  ipcMain.handle('dialog:selectDirectory', async event => {
+    const targetWindow = requireWorkbenchWindow(event);
     const options: Electron.OpenDialogOptions = {
       title: '选择 Git 项目目录',
       properties: ['openDirectory'],
     };
-    const result = targetWindow
-      ? await dialog.showOpenDialog(targetWindow, options)
-      : await dialog.showOpenDialog(options);
+    const result = await dialog.showOpenDialog(targetWindow, options);
     if (result.canceled || result.filePaths.length === 0) {
       return null;
     }
     return result.filePaths[0] ?? null;
   });
+}
+
+function isWorkbenchUrl(url: string): boolean {
+  if (!serverOrigin || !URL.canParse(url)) return false;
+  const parsed = new URL(url);
+  return parsed.protocol === 'http:' && parsed.origin === serverOrigin;
+}
+
+function requireWorkbenchWindow(event: IpcMainInvokeEvent): BrowserWindow {
+  const frame = event.senderFrame;
+  if (!mainWindow || mainWindow.isDestroyed() || event.sender !== mainWindow.webContents
+      || !frame || frame !== mainWindow.webContents.mainFrame || !isWorkbenchUrl(frame.url)) {
+    throw new Error('该操作需要工作台主窗口。');
+  }
+  return mainWindow;
 }
 
 if (singleInstanceLock) {
