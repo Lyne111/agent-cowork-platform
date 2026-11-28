@@ -59,6 +59,12 @@ export function time(value: string): string {
 }
 export function Icon({ name, size = 18 }: { name: string; size?: number }) {
   const paths: Record<string, ReactNode> = {
+    list: (
+      <>
+        <path d="M9 6h11M9 12h11M9 18h11" />
+        <path d="M4 6h.01M4 12h.01M4 18h.01" />
+      </>
+    ),
     board: (
       <>
         <rect x="3" y="3" width="7" height="18" rx="2" />

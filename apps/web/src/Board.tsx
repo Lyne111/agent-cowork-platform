@@ -5,19 +5,48 @@ import type { ModalState, Page } from './types.js';
 import { Empty, Icon, Status, taskLabels, time } from './ui.js';
 
 const statuses = Object.keys(taskLabels) as TaskStatus[];
+/** Kanban columns. Cancelled tasks are left out of the board and reached through the list view. */
+const boardColumns: TaskStatus[] = ['pending', 'running', 'blocked', 'awaiting_acceptance', 'completed'];
 
-export function TaskCard({ state, task, open }: { state: AppState; task: Task; open: () => void }) {
+type BoardView = 'kanban' | 'list';
+const VIEW_KEY = 'agent-cowork.board-view';
+function readView(): BoardView {
+  try {
+    return window.localStorage.getItem(VIEW_KEY) === 'list' ? 'list' : 'kanban';
+  } catch {
+    return 'kanban';
+  }
+}
+function saveView(view: BoardView) {
+  try {
+    window.localStorage.setItem(VIEW_KEY, view);
+  } catch {
+    // Storage can be unavailable (private mode, blocked site data); the choice then lasts for this visit only.
+  }
+}
+
+export function TaskCard({
+  state,
+  task,
+  open,
+  compact = false,
+}: {
+  state: AppState;
+  task: Task;
+  open: () => void;
+  compact?: boolean;
+}) {
   const owner = state.profiles.find((profile) => profile.id === task.ownerId);
   return (
-    <button className="task-card" onClick={open}>
+    <button className={compact ? 'task-card compact' : 'task-card'} onClick={open}>
       <div className="row-between">
         <span className="task-project">
           {state.projects.find((project) => project.id === task.projectId)?.name || '项目'}
         </span>
-        <Status value={task.status} />
+        {!compact && <Status value={task.status} />}
       </div>
       <h3>{task.title}</h3>
-      <p>{task.goal}</p>
+      {!compact && <p>{task.goal}</p>}
       <div className="task-footer">
         <span className="task-owner">
           <span className="mini-avatar">{owner?.name.slice(0, 1) || '?'}</span>
@@ -33,6 +62,47 @@ export function TaskCard({ state, task, open }: { state: AppState; task: Task; o
   );
 }
 
+function TaskList({
+  state,
+  tasks,
+  openTask,
+}: {
+  state: AppState;
+  tasks: Task[];
+  openTask: (task: Task) => () => void;
+}) {
+  return (
+    <div className="task-list">
+      <div className="task-list-head" aria-hidden="true">
+        <span>任务</span>
+        <span>状态</span>
+        <span>负责人</span>
+        <span>复核</span>
+        <span>最近更新</span>
+      </div>
+      {tasks.map((task) => {
+        const owner = state.profiles.find((profile) => profile.id === task.ownerId);
+        return (
+          <button key={task.id} className="task-row" onClick={openTask(task)}>
+            <span className="task-row-title">
+              <strong>{task.title}</strong>
+              <small>{state.projects.find((project) => project.id === task.projectId)?.name || '项目'}</small>
+            </span>
+            <span className="task-row-status">
+              <Status value={task.status} />
+            </span>
+            <span className="task-row-owner">{owner?.name || '未指定'}</span>
+            <span className="task-row-reviewers">
+              {task.reviewerIds.length ? `${task.reviewerIds.length} 位复核者` : '人工验收'}
+            </span>
+            <span className="task-row-time">{time(task.updatedAt)}</span>
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
 export function Board({
   state,
   go,
@@ -42,17 +112,25 @@ export function Board({
   go: (page: Page) => void;
   open: (modal: ModalState) => void;
 }) {
+  const [view, setViewState] = useState<BoardView>(readView);
   const [filter, setFilter] = useState<TaskStatus | 'all'>('all');
   const [query, setQuery] = useState('');
   const [project, setProject] = useState('all');
-  const tasks = state.tasks
+  function setView(next: BoardView) {
+    setViewState(next);
+    saveView(next);
+  }
+  // Search and project apply to both views; the status filter only to the list (the board shows every status).
+  const visible = state.tasks
     .filter(
       (task) =>
-        (filter === 'all' || task.status === filter) &&
         (project === 'all' || task.projectId === project) &&
         `${task.title} ${task.goal}`.toLowerCase().includes(query.toLowerCase()),
     )
     .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+  const tasks = view === 'list' ? visible.filter((task) => filter === 'all' || task.status === filter) : visible;
+  const cancelled = visible.filter((task) => task.status === 'cancelled').length;
+  const openTask = (task: Task) => () => go({ view: 'task', taskId: task.id });
   const inbox = [
     ...state.approvals
       .filter((item) => item.status === 'pending')
@@ -113,16 +191,34 @@ export function Board({
       )}
       <section className="tasks-section">
         <div className="board-toolbar">
-          <div className="filter-tabs" aria-label="任务状态筛选">
-            <button className={filter === 'all' ? 'selected' : ''} onClick={() => setFilter('all')}>
-              全部
-            </button>
-            {statuses.map((status) => (
-              <button key={status} className={filter === status ? 'selected' : ''} onClick={() => setFilter(status)}>
-                {taskLabels[status]}
-                <small>{state.tasks.filter((task) => task.status === status).length}</small>
+          <div className="toolbar-views">
+            <div className="view-switch" role="group" aria-label="任务视图">
+              <button aria-pressed={view === 'kanban'} onClick={() => setView('kanban')}>
+                <Icon name="board" size={15} />
+                看板
               </button>
-            ))}
+              <button aria-pressed={view === 'list'} onClick={() => setView('list')}>
+                <Icon name="list" size={15} />
+                列表
+              </button>
+            </div>
+            {view === 'list' && (
+              <div className="filter-tabs" aria-label="任务状态筛选">
+                <button className={filter === 'all' ? 'selected' : ''} onClick={() => setFilter('all')}>
+                  全部
+                </button>
+                {statuses.map((status) => (
+                  <button
+                    key={status}
+                    className={filter === status ? 'selected' : ''}
+                    onClick={() => setFilter(status)}
+                  >
+                    {taskLabels[status]}
+                    <small>{visible.filter((task) => task.status === status).length}</small>
+                  </button>
+                ))}
+              </div>
+            )}
           </div>
           <div className="toolbar-inputs">
             <label className="search-input">
@@ -178,12 +274,44 @@ export function Board({
           <div className="panel">
             <Empty title="没有匹配的任务">试着调整状态、项目或搜索关键词。</Empty>
           </div>
+        ) : view === 'kanban' ? (
+          <>
+            <div className="kanban">
+              {boardColumns.map((status) => {
+                const items = visible.filter((task) => task.status === status);
+                return (
+                  <section className="kanban-column" key={status} aria-label={taskLabels[status]}>
+                    <header className="kanban-column-head">
+                      <Status value={status} />
+                      <span className="count">{items.length}</span>
+                    </header>
+                    <div className="kanban-cards">
+                      {items.length ? (
+                        items.map((task) => (
+                          <TaskCard key={task.id} state={state} task={task} open={openTask(task)} compact />
+                        ))
+                      ) : (
+                        <p className="kanban-empty">暂无</p>
+                      )}
+                    </div>
+                  </section>
+                );
+              })}
+            </div>
+            {cancelled > 0 && (
+              <button
+                className="text-button kanban-cancelled"
+                onClick={() => {
+                  setFilter('cancelled');
+                  setView('list');
+                }}
+              >
+                已取消 {cancelled} 个 · 在列表中查看 <Icon name="arrow" size={13} />
+              </button>
+            )}
+          </>
         ) : (
-          <div className="task-grid">
-            {tasks.map((task) => (
-              <TaskCard key={task.id} state={state} task={task} open={() => go({ view: 'task', taskId: task.id })} />
-            ))}
-          </div>
+          <TaskList state={state} tasks={tasks} openTask={openTask} />
         )}
       </section>
       <div className="board-footnote">
