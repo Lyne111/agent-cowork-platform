@@ -129,7 +129,7 @@ export class Core {
       run={...run,status:next??run.status,nativeSessionId:input.nativeSessionId??run.nativeSessionId,nativeTurnId:input.nativeTurnId??run.nativeTurnId,evidence:input.evidence??run.evidence,usage:input.usage??run.usage,error:next==='failed'?input.text:run.error,updatedAt:now()};
       this.store.put('runs',run);
       if(['accepted','running','waiting_user'].includes(run.status)) this.commandStatus(run.id,'accepted');
-      if(run.status==='unverified') {this.commandStatus(run.id,'unverified');this.bump(task,{frozen:true,freezeReason:task.freezeReason??'recovery',status:'blocked'});}
+      if(run.status==='unverified') {this.commandStatus(run.id,'unverified');this.expireRequests(run.id);this.bump(task,{frozen:true,freezeReason:task.freezeReason??'recovery',status:'blocked'});}
       if(terminal(run.status)) {this.commandStatus(run.id,'finished');this.expireRequests(run.id);}
       this.refreshTask(task.id);return event;
     });
@@ -255,7 +255,10 @@ export class Core {
     return this.store.transaction(()=>{
       this.user(actor);const approval=this.required<Approval>('approvals',approvalId);const run=this.getRun(approval.runId);this.requestable(run);
       assert(approval.status==='pending','REQUEST_EXPIRED','Approval is no longer pending.');assert(approval.options.includes(answer),'INVALID_ANSWER','Answer must match a native approval option.',400);
-      const result=this.store.put('approvals',{...approval,status:'answered' as const,answer});this.log(this.getTask(run.taskId),'approval.answered','user',answer,run.id);return result;
+      const result = this.store.put('approvals', { ...approval, status: 'answered' as const, answer });
+      this.resumeAfterAnswer(run);
+      this.log(this.getTask(run.taskId), 'approval.answered', 'user', answer, run.id);
+      return result;
     });
   }
   addQuestion(input:{runId:string;nativeId:string;prompt:string}):Question {
@@ -269,7 +272,10 @@ export class Core {
   answerQuestion(questionId:string,answer:string,actor='user'):Question {
     return this.store.transaction(()=>{
       this.user(actor);const question=this.required<Question>('questions',questionId);const run=this.getRun(question.runId);this.requestable(run);assert(question.status==='pending','REQUEST_EXPIRED','Question is no longer pending.');
-      const result=this.store.put('questions',{...question,status:'answered' as const,answer:text(answer,'Answer')});this.log(this.getTask(run.taskId),'question.answered','user',result.answer,run.id);return result;
+      const result = this.store.put('questions', { ...question, status: 'answered' as const, answer: text(answer, 'Answer') });
+      this.resumeAfterAnswer(run);
+      this.log(this.getTask(run.taskId), 'question.answered', 'user', result.answer, run.id);
+      return result;
     });
   }
   private required<T>(table:Parameters<Store['get']>[0],key:string):T { const entity=this.store.get<T>(table,key);assert(entity,'NOT_FOUND',`${table} record not found.`,404);return entity; }
@@ -302,6 +308,11 @@ export class Core {
   private workspaceKey(path:string):string {return process.platform==='win32'?path.toLowerCase():path;}
   private requestable(run:Run):void {
     const task=this.getTask(run.taskId);assert(['sending','accepted','running','waiting_user'].includes(run.status)&&!task.frozen&&run.flow===task.flow&&run.ownerGeneration===task.ownerGeneration,'REQUEST_EXPIRED','Execution no longer accepts user responses.');
+  }
+  private resumeAfterAnswer(run: Run): void {
+    if (run.status === 'waiting_user' && !this.store.hasPendingRequest(run.id)) {
+      this.store.put('runs', { ...run, status: 'running', updatedAt: now() });
+    }
   }
   private expireRequests(runId:string):void {
     for(const a of this.store.all<Approval>('approvals').filter(a=>a.runId===runId&&a.status==='pending'))this.store.put('approvals',{...a,status:'expired'});

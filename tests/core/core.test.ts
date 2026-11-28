@@ -160,6 +160,32 @@ test('native request deduplication, answer types, actor checks and stale request
   const pending=f.core.addQuestion({runId:run.id,nativeId:'q2',prompt:'Continue?'});f.restart();assert.equal(f.core.snapshot().questions.find(q=>q.id===pending.id)?.status,'expired');assert.throws(()=>f.core.answerQuestion(pending.id,'yes'),{code:'REQUEST_EXPIRED'});
 });
 
+for (const first of ['question', 'approval'] as const) {
+  test(`a run resumes after the last pending request (${first} answered first)`, t => {
+    const f = fixture(t);
+    const run = f.queue(f.task());
+    f.core.claimNext();
+    const question = f.core.addQuestion({ runId: run.id, nativeId: 'question', prompt: 'Which label?' });
+    const approval = f.core.addApproval({ runId: run.id, nativeId: 'approval', kind: 'file', prompt: 'Save?', options: ['yes', 'no'] });
+    const other = f.queue(f.task());
+    f.core.claimNext();
+    f.core.addQuestion({ runId: other.id, nativeId: 'question', prompt: 'Another task?' });
+    const answer = {
+      question: () => f.core.answerQuestion(question.id, 'blue'),
+      approval: () => f.core.answerApproval(approval.id, 'yes'),
+    };
+    answer[first]();
+    assert.equal(f.core.getRun(run.id).status, 'waiting_user');
+    answer[first === 'question' ? 'approval' : 'question']();
+    assert.equal(f.core.getRun(run.id).status, 'running');
+    assert.equal(f.core.getRun(other.id).status, 'waiting_user');
+    assert.throws(answer[first], { code: 'REQUEST_EXPIRED' });
+    f.restart();
+    assert.equal(f.core.getRun(run.id).status, 'unverified');
+    assert.equal(f.core.snapshot().questions.find(q => q.id === question.id)?.status, 'answered');
+  });
+}
+
 test('verified recovery can track the original run while explicit stop freezes remain intact',t=>{
   const f=fixture(t);const task=f.task();const run=f.queue(task);f.core.claimNext();
   f.core.recordEvent({id:'accepted-session',runId:run.id,type:'accepted',source:'tool',text:'Native accepted',status:'accepted',nativeSessionId:'session-original'});f.restart();
