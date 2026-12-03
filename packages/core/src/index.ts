@@ -3,6 +3,8 @@ import { join } from 'node:path';
 import type { Acceptance, Approval, Artifact, ArtifactFile, Command, ContextSnapshot, Event, Project, Provider, Question, Review, RoleProfile, RuleRevision, Run, RunEventInput, RunRole, RunStatus, Snapshot, Task } from '../../protocol/src/index.js';
 import { Store } from './store.js';
 import { hasLegacyVerdictFreeze } from './legacy-review.js';
+import { dispatchBlock, type QueueBlock } from './dispatch.js';
+export { dispatchBlock } from './dispatch.js';
 import { assert, DomainError, hash, terminal, text, transitions } from './guards.js';
 export { DomainError } from './guards.js';
 export type * from '../../protocol/src/index.js';
@@ -11,7 +13,7 @@ const id = () => randomUUID();
 const providers: Provider[] = ['codex','antigravity','deepseek-harness'];
 type ContinueArtifactInput = { requestId: string; taskId: string; expectedVersion: number; artifactId: string };
 type VerifiedArtifact = { runId: string; baseCommit: string; artifactHash: string; snapshotPath: string };
-type StateSnapshot = Omit<Snapshot, 'tasks'> & { tasks: (Task & { continuable?: boolean })[] };
+type StateSnapshot = Omit<Snapshot, 'tasks'> & { tasks: (Task & { continuable?: boolean })[]; queueBlocks: Record<string, QueueBlock> };
 
 export class Core {
   private readonly store: Store;
@@ -21,9 +23,17 @@ export class Core {
     if (options.recover !== false) this.recover();
   }
   close(): void { this.store.close(); }
-  snapshot(): StateSnapshot {
+  snapshot(available?: (run: Run) => boolean): StateSnapshot {
     const state: Snapshot = { projects:this.store.all('projects'),profiles:this.store.all('profiles'),rules:this.store.all('rules'),tasks:this.store.all('tasks'),runs:this.store.all('runs'),commands:this.store.all('commands'),events:this.store.eventsAfter(0),artifacts:this.store.all('artifacts'),reviews:this.store.all('reviews'),approvals:this.store.all('approvals'),questions:this.store.all('questions'),acceptances:this.store.all('acceptances'),paused:this.store.setting('paused',false) };
-    return { ...state, tasks: state.tasks.map(task => {
+    const tasks = new Map(state.tasks.map(task => [task.id, task]));
+    const profiles = new Map(state.profiles.map(profile => [profile.id, profile]));
+    const queueBlocks: Record<string, QueueBlock> = {};
+    for (const run of state.runs) {
+      if (run.status !== 'queued') continue;
+      const block = dispatchBlock(run, tasks.get(run.taskId)!, profiles.get(run.profileId)!, state.paused, available);
+      if (block) queueBlocks[run.id] = block;
+    }
+    return { ...state, queueBlocks, tasks: state.tasks.map(task => {
       if (task.freezeReason !== 'error') return task;
       const artifact = state.artifacts.find(item => item.id === task.artifactId);
       return { ...task, continuable: hasLegacyVerdictFreeze(task, artifact, state.runs, state.reviews, state.events) };
@@ -111,9 +121,7 @@ export class Core {
       if(this.store.setting('paused',false)) return null;
       for(const run of this.store.all<Run>('runs').filter(r=>r.status==='queued')) {
         const task=this.getTask(run.taskId); const profile=this.getProfile(run.profileId);
-        if(task.frozen||task.cancelRequested||['completed','cancelled'].includes(task.status)||!profile.enabled) continue;
-        if(run.flow!==task.flow||run.ownerGeneration!==task.ownerGeneration) continue;
-        if (available && !available(run)) continue;
+        if (dispatchBlock(run, task, profile, false, available)) continue;
         const claimed={...run,status:'sending' as const,updatedAt:now()};this.store.put('runs',claimed);
         this.commandStatus(run.id,'sending');this.log(task,'run.sending','system','Dispatch started.',run.id);return claimed;
       }
@@ -299,9 +307,17 @@ export class Core {
     return this.store.transaction(()=>{
       this.user(actor);const task=this.getTask(input.taskId);this.version(task,input.expectedVersion);
       assert(task.artifactId===input.artifactId&&task.reviewerIds.includes(input.profileId)&&!task.frozen,'STALE_ARTIFACT','Review is not current.');
-      assert(!this.taskRuns(task.id).some(r=>r.profileId===input.profileId&&r.flow===task.flow&&!terminal(r.status)),'RUN_ACTIVE','Stop the review execution before skipping it.');
+      const active = this.taskRuns(task.id).find(run => run.profileId === input.profileId && run.flow === task.flow && !terminal(run.status));
+      if (active) {
+        const commands = this.store.forRun<Command>('commands', active.id);
+        assert(active.role === 'review' && active.artifactId === input.artifactId && active.ownerGeneration === task.ownerGeneration
+          && active.status === 'queued' && !active.nativeSessionId && !active.nativeTurnId && commands.length === 1
+          && commands[0].kind === 'enqueue_review' && commands[0].status === 'pending',
+          'RUN_ACTIVE', 'Only a review confirmed unsent can be skipped before it ends.');
+        this.stopUnsentRun(active);
+      }
       assert(!this.store.all<Review>('reviews').some(r=>r.profileId===input.profileId&&r.artifactId===input.artifactId),'REVIEW_EXISTS','Review already recorded.');
-      const review:Review={id:id(),taskId:task.id,runId:null,profileId:input.profileId,artifactId:input.artifactId,verdict:'changes_requested',text:text(input.reason,'Skip reason'),skipped:true,createdAt:now()};this.store.put('reviews',review);this.log(task,'review.skipped','user',review.text);this.refreshTask(task.id);return review;
+      const review:Review={id:id(),taskId:task.id,runId:null,profileId:input.profileId,artifactId:input.artifactId,verdict:'changes_requested',text:text(input.reason,'Skip reason'),skipped:true,createdAt:now()};this.store.put('reviews',review);this.log(task,'review.skipped','user',review.text,active?.id);this.refreshTask(task.id);return review;
     });
   }
   acceptTask(input: {requestId:string;taskId:string;artifactId:string;expectedVersion:number;comment?:string},actor='user'):Acceptance {
@@ -396,7 +412,7 @@ export class Core {
       const command:Command={id:requestId,kind,payloadHash,taskId:kind==='create_task'?result.id:value.taskId??(typeof input.taskId==='string'?input.taskId:null),runId:runKind?result.id:null,status:runKind?'pending':'finished',result,createdAt:now()};this.store.put('commands',command);return result;
     });
   }
-  private commandStatus(runId:string,status:Command['status']):void {for(const command of this.store.all<Command>('commands').filter(c=>c.runId===runId))this.store.put('commands',{...command,status});}
+  private commandStatus(runId:string,status:Command['status']):void {for(const command of this.store.forRun<Command>('commands', runId))this.store.put('commands',{...command,status});}
   private newRun(task:Task,profileId:string,role:RunRole,workspacePath:string,artifactId:string|null):Run {
     const profile=this.getProfile(profileId);assert(profile.enabled,'PROFILE_DISABLED','Profile is disabled.');
     if(role==='implement') assert(!this.store.all<Run>('runs').some(r=>r.role==='implement'&&!terminal(r.status)&&this.workspaceKey(r.workspacePath)===this.workspaceKey(workspacePath)),'WORKSPACE_BUSY','Another execution owns this workspace.');

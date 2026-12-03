@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { basename, dirname, join } from 'node:path';
 import { readFile } from 'node:fs/promises';
-import type { Core } from '../../../packages/core/src/index.js';
+import { dispatchBlock, type Core } from '../../../packages/core/src/index.js';
 import type { Provider, Run, RunRole, Usage } from '../../../packages/protocol/src/index.js';
 import { captureArtifact, createTaskWorkspace, verifyArtifact } from '../../../packages/workspace/src/index.js';
 import { HttpError } from './validation.js';
@@ -54,8 +54,10 @@ export class Scheduler {
     return promise;
   }
 
+  supports(provider: Provider, role: RunRole) { return this.runtimes[provider]?.supports(role) === true; }
+
   ensureAvailable(provider: Provider, role: RunRole) {
-    if (!this.runtimes[provider]?.supports(role)) throw new HttpError('PROVIDER_UNVERIFIED', `${provider} 的${role === 'implement' ? '执行' : '只读复核'}能力尚未完成真实兼容性验证，当前不能派单。请先按 docs/compatibility.md 完成验证。`, 409);
+    if (!this.supports(provider, role)) throw new HttpError('PROVIDER_UNVERIFIED', `${provider} 的${role === 'implement' ? '执行' : '只读复核'}能力尚未完成真实兼容性验证，当前不能派单。请先按 docs/compatibility.md 完成验证。`, 409);
   }
 
   kick() {
@@ -65,7 +67,7 @@ export class Scheduler {
       try {
         for (;;) {
           if (this.closing) return;
-          const run = this.core.claimNext(candidate => this.runtimes[candidate.provider]?.supports(candidate.role) === true);
+          const run = this.core.claimNext(candidate => this.supports(candidate.provider, candidate.role));
           if (!run) return;
           await this.execute(run);
         }
@@ -131,10 +133,8 @@ export class Scheduler {
       const latest = this.core.getRun(run.id);
       const task = this.core.getTask(run.taskId);
       const runtime = this.runtimes[latest.provider];
-      if (this.closing || latest.status !== 'sending' || task.frozen || task.cancelRequested
-          || ['completed', 'cancelled'].includes(task.status) || latest.flow !== task.flow
-          || latest.ownerGeneration !== task.ownerGeneration || (latest.role === 'review' && latest.artifactId !== task.artifactId)
-          || !this.core.getProfile(latest.profileId).enabled || !runtime?.supports(latest.role)) {
+      if (this.closing || latest.status !== 'sending' || !runtime
+          || dispatchBlock(latest, task, this.core.getProfile(latest.profileId), false, candidate => runtime.supports(candidate.role))) {
         this.core.stopBeforeSubmit(run.id, '执行准备期间派单条件已变化，已确认未向工具投递。');
         return;
       }

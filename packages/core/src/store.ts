@@ -59,6 +59,10 @@ export class Store {
     const rows = this.db.prepare(`SELECT data FROM ${table} WHERE task_id=? ORDER BY rowid`).all(taskId) as { data: string }[];
     return rows.map(row => JSON.parse(row.data) as T);
   }
+  forRun<T>(table: 'commands' | 'approvals' | 'questions', runId: string): T[] {
+    const rows = this.db.prepare(`SELECT data FROM ${table} WHERE run_id=? ORDER BY rowid`).all(runId) as { data: string }[];
+    return rows.map(row => JSON.parse(row.data) as T);
+  }
   get<T>(table: Table, id: string): T | undefined {
     const row = this.db.prepare(`SELECT data FROM ${table} WHERE id=?`).get(id) as { data: string } | undefined;
     return row ? JSON.parse(row.data) as T : undefined;

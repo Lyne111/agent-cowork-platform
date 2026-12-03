@@ -132,6 +132,26 @@ test('cancel intent stays blocked until original execution ends; unsent runs can
   const queuedTask=f.task();const queued=f.queue(queuedTask);f.core.requestStop(queuedTask.id,true);assert.equal(f.core.getRun(queued.id).status,'stopped');assert.equal(f.core.getTask(queuedTask.id).status,'cancelled');
 });
 
+test('a queued review skip loses to a claim and rolls back invalid decisions', t => {
+  const f = fixture(t);
+  const task = f.task(['harness-reviewer', 'antigravity-checker']);
+  const writer = f.queue(task);
+  f.core.claimNext(); f.finish(writer);
+  const artifact = f.artifact(writer);
+  const [first, second] = f.core.snapshot().runs.filter(r => r.role === 'review');
+  const decision = { taskId: task.id, artifactId: artifact.id, profileId: first.profileId, expectedVersion: f.core.getTask(task.id).version, reason: 'Checked' };
+  assert.throws(() => f.core.skipReview({ ...decision, reason: '' }), { code: 'INVALID_INPUT' });
+  assert.equal(f.core.getRun(first.id).status, 'queued');
+  assert.equal(f.core.snapshot().commands.find(c => c.runId === first.id)?.status, 'pending');
+  assert.equal(f.core.claimNext()?.id, first.id);
+  assert.throws(() => f.core.skipReview(decision), { code: 'RUN_ACTIVE' });
+  f.core.skipReview({ ...decision, profileId: second.profileId });
+  f.restart();
+  assert.throws(() => f.core.skipReview({ ...decision, expectedVersion: f.core.getTask(task.id).version }));
+  assert.equal(f.core.getRun(first.id).status, 'unverified');
+  assert.equal(f.core.snapshot().reviews.length, 1);
+});
+
 test('fixed artifact reviews lead to user-only acceptance; model objections are preserved',t=>{
   const f=fixture(t);const task=f.task(['harness-reviewer','antigravity-checker']);const run=f.queue(task);f.core.claimNext();f.finish(run);const artifact=f.artifact(run);
   assert.equal(f.core.getTask(task.id).status,'running');

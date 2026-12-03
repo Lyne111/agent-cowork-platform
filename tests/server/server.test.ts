@@ -262,6 +262,66 @@ for (const alreadyQueued of [0, 1]) {
   });
 }
 
+test('queueBlocks explains current claim failures and skip-review ends only the selected queued review', async () => {
+  let available = false;
+  const sent: string[] = [];
+  const runtime: RuntimeAdapter = { supports: () => available, async submit(run) {
+    sent.push(run.id); return { status: 'succeeded', evidence: 'Fixture exit.', review: { verdict: 'pass', text: 'Reviewed.' } };
+  }, async cancel() {} };
+  const f = await fixture({ antigravity: runtime });
+  try {
+    const { task, artifact, snapshot } = await legacyHandoff(f);
+    for (const id of task.reviewerIds) {
+      const p = f.core.getProfile(id);
+      f.core.saveProfile({ ...p, expectedVersion: p.version, enabled: true });
+    }
+    f.core.enqueueMissingReviews(artifact, snapshot.snapshotPath);
+    const [first, second] = f.core.snapshot().runs.filter(run => run.role === 'review');
+    const blocks = async () => (await f.app.inject({ url: '/api/state', headers: f.headers })).json().queueBlocks;
+    let reasons = await blocks();
+    assert.deepEqual(Object.keys(reasons).sort(), [first.id, second.id].sort());
+    assert.equal(reasons[first.id].code, 'provider_unavailable');
+    assert.equal(typeof reasons[first.id].message, 'string');
+    available = true;
+    assert.equal((await blocks())[second.id], undefined);
+    f.core.setPaused(true);
+    assert.equal((await blocks())[second.id].code, 'paused');
+    f.core.setPaused(false);
+    const p = f.core.getProfile(first.profileId);
+    f.core.saveProfile({ ...p, expectedVersion: p.version, enabled: false });
+    assert.equal((await blocks())[first.id].code, 'profile_disabled');
+    const input = { version: f.core.getTask(task.id).version, artifactId: artifact.id, profileId: first.profileId, reason: '已人工核对第一位' };
+    const url = `/api/tasks/${task.id}/skip-review`;
+    assert.equal((await f.post(url, { ...input, artifactId: 'previous' })).json().code, 'STALE_ARTIFACT');
+    assert.equal((await f.post(url, { ...input, version: input.version - 1 })).json().code, 'STALE_VERSION');
+    assert.equal(f.core.getRun(first.id).status, 'queued');
+    const result = await f.post(url, input);
+    assert.equal(result.statusCode, 200);
+    assert.equal(result.json().text, input.reason);
+    assert.equal(result.json().skipped, true);
+    assert.equal(f.core.getRun(first.id).status, 'stopped');
+    assert.equal(f.core.snapshot().commands.find(c => c.runId === first.id)?.status, 'cancelled');
+    assert.equal(f.core.getRun(second.id).status, 'queued');
+    assert.deepEqual(await blocks(), {});
+    f.scheduler.kick(); await f.scheduler.idle();
+    assert.deepEqual(sent, [second.id]);
+    assert.equal(f.core.getTask(task.id).status, 'awaiting_acceptance');
+  } finally { await f.cleanup(); }
+});
+
+test('queueBlocks distinguishes a legacy frozen queue from a cancellation', async () => {
+  const f = await fixture();
+  try {
+    const { task, reviewRuns } = await legacyVerdictFreeze(f);
+    const blocks = async () => (await f.app.inject({ url: '/api/state', headers: f.headers })).json().queueBlocks;
+    assert.equal((await blocks())[reviewRuns[1].id].code, 'task_frozen');
+    const store = new Store(join(f.dataDir, 'workbench.sqlite'));
+    try { store.put('tasks', { ...task, cancelRequested: true, freezeReason: 'stop' }); }
+    finally { store.close(); }
+    assert.equal((await blocks())[reviewRuns[1].id].code, 'cancel_requested');
+  } finally { await f.cleanup(); }
+});
+
 test('re-enabling a reviewer fills only outstanding work, and a damaged snapshot cannot dispatch', async () => {
   const f = await fixture();
   try {

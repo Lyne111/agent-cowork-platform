@@ -52,7 +52,7 @@ export async function buildServer(options: ServerOptions) {
   });
   const issuePairingCode = installSecurity(app, port);
 
-  app.get('/api/state', async () => ({ ...core.snapshot(), connections, dataDir }));
+  app.get('/api/state', async () => ({ ...core.snapshot(run => scheduler.supports(run.provider, run.role)), connections, dataDir }));
   app.post('/api/connections/probe', async request => {
     object(request.body, []);
     connections = await probe();
