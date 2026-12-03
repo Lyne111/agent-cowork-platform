@@ -1,7 +1,7 @@
 import { useMemo, useState, type FormEvent } from 'react';
 import type { Artifact, Question, Run, Task } from '../../../packages/protocol/src/index.js';
-import { apiFetch, requestIdFor, type AppState } from './api.js';
-import type { Mutate } from './forms.js';
+import { apiFetch, type AppState } from './api.js';
+import { useIdempotentIntent, type Mutate } from './forms.js';
 import { downloadBlob, Empty, Field, Icon, providerLabels, sourceLabels, Status, time } from './ui.js';
 
 const LARGE_DIFF_BYTES = 100 * 1024;
@@ -36,10 +36,27 @@ export function startBlockReason(state: AppState, task: Task): string | null {
 }
 
 function QuestionBox({ question, busy, mutate }: { question: Question; busy: boolean; mutate: Mutate }) {
+  const intent = useIdempotentIntent();
+  const [submitting, setSubmitting] = useState(false);
   const [answer, setAnswer] = useState('');
   async function submit(event: FormEvent) {
     event.preventDefault();
-    await mutate(`/api/questions/${question.id}/respond`, { answer }, '回答已保存并提交回传');
+    if (!intent.begin()) return;
+    const submittedAnswer = answer;
+    setSubmitting(true);
+    try {
+      const result = await mutate(
+        `/api/questions/${question.id}/respond`,
+        { answer: submittedAnswer },
+        '回答已保存并提交回传',
+      );
+      if (result.ok) {
+        setAnswer((current) => (current === submittedAnswer ? '' : current));
+      }
+    } finally {
+      setSubmitting(false);
+      intent.end();
+    }
   }
   return (
     <form className="decision-card" onSubmit={submit}>
@@ -48,7 +65,7 @@ function QuestionBox({ question, busy, mutate }: { question: Question; busy: boo
       <Field label="回答">
         <textarea required rows={3} value={answer} onChange={(e) => setAnswer(e.target.value)} maxLength={16000} />
       </Field>
-      <button className="button primary small" type="submit" disabled={busy || !answer.trim()}>
+      <button className="button primary small" type="submit" disabled={busy || submitting || !answer.trim()}>
         提交回答
       </button>
     </form>
@@ -56,17 +73,27 @@ function QuestionBox({ question, busy, mutate }: { question: Question; busy: boo
 }
 
 function ReconcileRunBox({ run, busy, mutate }: { run: Run; busy: boolean; mutate: Mutate }) {
+  const intent = useIdempotentIntent();
+  const [submitting, setSubmitting] = useState(false);
   const [evidence, setEvidence] = useState('');
   const trimmed = evidence.trim();
-  const invalid = busy || !trimmed || trimmed.length > 2000;
+  const invalid = busy || submitting || !trimmed || trimmed.length > 2000;
   async function reconcile(status: 'stopped' | 'failed') {
-    if (invalid) return;
-    const ok = await mutate(
-      `/api/runs/${encodeURIComponent(run.id)}/reconcile`,
-      { status, evidence: trimmed },
-      status === 'stopped' ? '已核对并确认原执行已停止' : '已核对并将原执行标记为失败',
-    );
-    if (ok) setEvidence('');
+    if (invalid || !intent.begin()) return;
+    setSubmitting(true);
+    try {
+      const result = await mutate(
+        `/api/runs/${encodeURIComponent(run.id)}/reconcile`,
+        { status, evidence: trimmed },
+        status === 'stopped' ? '已核对并确认原执行已停止' : '已核对并将原执行标记为失败',
+      );
+      if (result.ok) {
+        setEvidence((current) => (current.trim() === trimmed ? '' : current));
+      }
+    } finally {
+      setSubmitting(false);
+      intent.end();
+    }
   }
   return (
     <form className="decision-card" onSubmit={(event) => event.preventDefault()}>
@@ -144,15 +171,29 @@ function SkipReviewBox({
   busy: boolean;
   mutate: Mutate;
 }) {
+  const intent = useIdempotentIntent();
+  const [submitting, setSubmitting] = useState(false);
   const [reason, setReason] = useState('');
   const [expanded, setExpanded] = useState(false);
   async function submit(event: FormEvent) {
     event.preventDefault();
-    await mutate(
-      `/api/tasks/${task.id}/skip-review`,
-      { version: task.version, profileId, artifactId: task.artifactId, reason },
-      '已记录跳过复核的决定，仍需用户验收成果',
-    );
+    if (!intent.begin()) return;
+    setSubmitting(true);
+    try {
+      const submittedReason = reason;
+      const result = await mutate(
+        `/api/tasks/${task.id}/skip-review`,
+        { version: task.version, profileId, artifactId: task.artifactId, reason: submittedReason },
+        '已记录跳过复核的决定，仍需用户验收成果',
+      );
+      if (result.ok) {
+        setReason((current) => (current === submittedReason ? '' : current));
+        setExpanded(false);
+      }
+    } finally {
+      setSubmitting(false);
+      intent.end();
+    }
   }
   const heading = failedStatus
     ? `${name} 的复核执行${failedStatus === 'failed' ? '失败' : '已停止'}，未能提交复核意见`
@@ -180,7 +221,7 @@ function SkipReviewBox({
               placeholder="说明为何在缺少该复核意见的情况下继续进入验收，或建议改用「确认返工」。"
             />
           </Field>
-          <button type="submit" className="button small subtle" disabled={busy || !reason.trim()}>
+          <button type="submit" className="button small subtle" disabled={busy || submitting || !reason.trim()}>
             确认跳过这位复核者
           </button>
         </form>
@@ -371,6 +412,10 @@ export function TaskDetail({
 }) {
   const [tab, setTab] = useState<'activity' | 'artifacts' | 'context'>('activity');
   const [comment, setComment] = useState('');
+  const commentIntent = useIdempotentIntent();
+  const startIntent = useIdempotentIntent();
+  const [commentSubmitting, setCommentSubmitting] = useState(false);
+  const [startSubmitting, setStartSubmitting] = useState(false);
   const project = state.projects.find((project) => project.id === task.projectId);
   const owner = state.profiles.find((profile) => profile.id === task.ownerId);
   const runs = state.runs.filter((run) => run.taskId === task.id);
@@ -405,15 +450,45 @@ export function TaskDetail({
   const attentionCount = approvals.length + questions.length + unverifiedRuns.length;
   async function addComment(event: FormEvent) {
     event.preventDefault();
-    if (await mutate(`/api/tasks/${task.id}/comment`, { text: comment }, '讨论记录已保存')) setComment('');
+    if (!commentIntent.begin()) return;
+    const submittedText = comment;
+    setCommentSubmitting(true);
+    try {
+      const payload = { text: submittedText };
+      const result = await mutate(
+        `/api/tasks/${task.id}/comment`,
+        { ...payload, requestId: commentIntent.requestIdForPayload(payload) },
+        '讨论记录已保存',
+      );
+      if (result.ok) {
+        commentIntent.clear();
+        // 仅当输入框内容仍与本次已提交内容一致时清空，保留发送期间继续输入的新草稿
+        setComment((current) => (current === submittedText ? '' : current));
+      } else if (result.outcome === 'rejected') {
+        commentIntent.clear();
+      }
+    } finally {
+      setCommentSubmitting(false);
+      commentIntent.end();
+    }
   }
   async function start() {
-    const payload = { version: task.version };
-    await mutate(
-      `/api/tasks/${task.id}/start`,
-      { ...payload, requestId: requestIdFor(`start:${task.id}`, payload) },
-      '已请求启动，执行状态以工具回执为准',
-    );
+    if (!startIntent.begin()) return;
+    setStartSubmitting(true);
+    try {
+      const payload = { version: task.version };
+      const result = await mutate(
+        `/api/tasks/${task.id}/start`,
+        { ...payload, requestId: startIntent.requestIdForPayload(payload) },
+        '已请求启动，执行状态以工具回执为准',
+      );
+      if (result.ok || result.outcome === 'rejected') {
+        startIntent.clear();
+      }
+    } finally {
+      setStartSubmitting(false);
+      startIntent.end();
+    }
   }
   return (
     <div className="detail-layout">
@@ -439,7 +514,7 @@ export function TaskDetail({
               <button
                 className="button primary"
                 onClick={() => void start()}
-                disabled={busy || !!blocked}
+                disabled={busy || startSubmitting || !!blocked}
                 title={blocked || undefined}
               >
                 <Icon name="play" size={16} />
@@ -629,7 +704,7 @@ export function TaskDetail({
                   <button
                     type="submit"
                     className="button small subtle"
-                    disabled={busy || !comment.trim()}
+                    disabled={busy || commentSubmitting || !comment.trim()}
                     title={comment.trim() ? undefined : '先输入讨论内容'}
                   >
                     记录讨论
@@ -883,20 +958,32 @@ export function AcceptanceForm({
   mutate: Mutate;
   done: () => void;
 }) {
+  const intent = useIdempotentIntent();
+  const [submitting, setSubmitting] = useState(false);
   const [comment, setComment] = useState('');
   const [confirmed, setConfirmed] = useState(false);
   const artifact = state.artifacts.find((artifact) => artifact.id === task.artifactId);
   async function submit(event: FormEvent) {
     event.preventDefault();
-    const payload = { version: task.version, artifactId: task.artifactId, comment };
-    if (
-      await mutate(
+    if (!intent.begin()) return;
+    setSubmitting(true);
+    try {
+      const payload = { version: task.version, artifactId: task.artifactId, comment };
+      const result = await mutate(
         `/api/tasks/${task.id}/accept`,
-        { ...payload, requestId: requestIdFor(`accept:${task.id}`, payload) },
+        { ...payload, requestId: intent.requestIdForPayload(payload) },
         '已验收指定成果版本',
-      )
-    )
-      done();
+      );
+      if (result.ok) {
+        intent.clear();
+        done();
+      } else if (result.outcome === 'rejected') {
+        intent.clear();
+      }
+    } finally {
+      setSubmitting(false);
+      intent.end();
+    }
   }
   return (
     <form onSubmit={submit}>
@@ -917,7 +1004,7 @@ export function AcceptanceForm({
         我已检查对应成果、证据和复核意见，确认接受这一版
       </label>
       <div className="form-actions">
-        <button type="submit" className="button primary" disabled={busy || !confirmed || !artifact}>
+        <button type="submit" className="button primary" disabled={busy || submitting || !confirmed || !artifact}>
           确认通过验收
         </button>
       </div>

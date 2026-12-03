@@ -1,9 +1,45 @@
-import { useId, useState, type FormEvent } from 'react';
+import { useId, useRef, useState, type FormEvent } from 'react';
 import type { RoleProfile, RuleRevision, Task } from '../../../packages/protocol/src/index.js';
-import { newRequestId, requestIdFor, type AppState } from './api.js';
+import { newRequestId, type AppState } from './api.js';
 import { Field, kindLabels, providerLabels, roleLabels, scopeLabels } from './ui.js';
 
-export type Mutate = (path: string, body: unknown, success?: string) => Promise<boolean>;
+export type MutateResult =
+  | { ok: true; refreshed: true; data: unknown }
+  | { ok: true; refreshed: false; data: unknown; refreshError: string }
+  | { ok: false; outcome: 'rejected' | 'unknown'; error: string; status?: number; code?: string };
+
+export type Mutate = (path: string, body: unknown, success?: string) => Promise<MutateResult>;
+
+/** 锁定进行中的提交意图，并在结果未知时保留同一请求编号供安全重试。 */
+export function useIdempotentIntent() {
+  const intentRef = useRef<{ key: string; requestId: string } | null>(null);
+  const submittingRef = useRef(false);
+
+  function begin(): boolean {
+    if (submittingRef.current) return false;
+    submittingRef.current = true;
+    return true;
+  }
+
+  function end(): void {
+    submittingRef.current = false;
+  }
+
+  function requestIdForPayload(payload: unknown): string {
+    const key = JSON.stringify(payload);
+    if (!intentRef.current || intentRef.current.key !== key) {
+      intentRef.current = { key, requestId: newRequestId() };
+    }
+    return intentRef.current.requestId;
+  }
+
+  function clear(): void {
+    intentRef.current = null;
+  }
+
+  return { begin, end, requestIdForPayload, clear };
+}
+
 type Common = { state: AppState; busy: boolean; mutate: Mutate; done: () => void };
 function actions(busy: boolean, label: string, disabled = false) {
   return (
@@ -30,6 +66,8 @@ function stripWrappingQuotes(value: string, trimUnquoted = false): string {
 
 export function ProjectForm({ busy, mutate, done }: Common) {
   const pathInputId = useId();
+  const intent = useIdempotentIntent();
+  const [submitting, setSubmitting] = useState(false);
   const [name, setName] = useState('');
   const [path, setPath] = useState('');
   const [pickingDir, setPickingDir] = useState(false);
@@ -60,8 +98,15 @@ export function ProjectForm({ busy, mutate, done }: Common) {
     event.preventDefault();
     const normalizedPath = stripWrappingQuotes(path, true);
     setPath(normalizedPath);
-    if (!normalizedPath) return;
-    if (await mutate('/api/projects', { name, path: normalizedPath }, '项目已添加')) done();
+    if (!normalizedPath || !intent.begin()) return;
+    setSubmitting(true);
+    try {
+      const result = await mutate('/api/projects', { name, path: normalizedPath }, '项目已添加');
+      if (result.ok) done();
+    } finally {
+      setSubmitting(false);
+      intent.end();
+    }
   }
   return (
     <form onSubmit={submit}>
@@ -114,12 +159,14 @@ export function ProjectForm({ busy, mutate, done }: Common) {
         )}
       </div>
       <div className="callout">项目须已有 Git 提交。工作台会保留你的未提交修改；开始写任务前需要先处理这些修改。</div>
-      {actions(busy, '检查并添加项目')}
+      {actions(busy || submitting, '检查并添加项目')}
     </form>
   );
 }
 
 export function ProfileForm({ state, busy, mutate, done, profile }: Common & { profile?: RoleProfile }) {
+  const intent = useIdempotentIntent();
+  const [submitting, setSubmitting] = useState(false);
   const [name, setName] = useState(profile?.name || '');
   const [role, setRole] = useState<RoleProfile['role']>(profile?.role || 'implementer');
   const [provider, setProvider] = useState<RoleProfile['provider']>(profile?.provider || 'codex');
@@ -128,23 +175,34 @@ export function ProfileForm({ state, busy, mutate, done, profile }: Common & { p
   const [enabled, setEnabled] = useState(profile?.enabled ?? true);
   async function submit(event: FormEvent) {
     event.preventDefault();
-    if (
-      await mutate(
+    if (!intent.begin()) return;
+    setSubmitting(true);
+    try {
+      const payload = {
+        id: profile?.id,
+        expectedVersion: profile?.version,
+        name,
+        role,
+        provider,
+        model: model || null,
+        instructions,
+        enabled,
+      };
+      const result = await mutate(
         '/api/profiles',
-        {
-          id: profile?.id,
-          expectedVersion: profile?.version,
-          name,
-          role,
-          provider,
-          model: model || null,
-          instructions,
-          enabled,
-        },
+        { ...payload, requestId: intent.requestIdForPayload(payload) },
         '角色档案已保存',
-      )
-    )
-      done();
+      );
+      if (result.ok) {
+        intent.clear();
+        done();
+      } else if (result.outcome === 'rejected') {
+        intent.clear();
+      }
+    } finally {
+      setSubmitting(false);
+      intent.end();
+    }
   }
   return (
     <form onSubmit={submit}>
@@ -203,12 +261,14 @@ export function ProfileForm({ state, busy, mutate, done, profile }: Common & { p
       {!state.connections.find((connection) => connection.id === provider)?.dispatchReady && (
         <div className="callout">该工具尚未通过真实执行验证。你可以先保存角色，接入完成后再派单。</div>
       )}
-      {actions(busy, '保存角色档案')}
+      {actions(busy || submitting, '保存角色档案')}
     </form>
   );
 }
 
 export function RuleForm({ state, busy, mutate, done, rule }: Common & { rule?: RuleRevision }) {
+  const intent = useIdempotentIntent();
+  const [submitting, setSubmitting] = useState(false);
   const [scope, setScope] = useState<RuleRevision['scope']>(rule?.scope || 'project');
   const [projectId, setProjectId] = useState(rule?.projectId || state.projects[0]?.id || '');
   const [profileId, setProfileId] = useState(rule?.profileId || state.profiles[0]?.id || '');
@@ -224,24 +284,35 @@ export function RuleForm({ state, busy, mutate, done, rule }: Common & { rule?: 
     : [];
   async function submit(event: FormEvent) {
     event.preventDefault();
-    if (
-      await mutate(
+    if (!intent.begin()) return;
+    setSubmitting(true);
+    try {
+      const payload = {
+        id: rule?.id,
+        expectedVersion: rule?.version,
+        scope,
+        projectId: scope === 'global' ? null : projectId || null,
+        profileId: scope === 'role' ? profileId : null,
+        kind,
+        content,
+        source,
+        confirmed: true,
+      };
+      const result = await mutate(
         '/api/rules',
-        {
-          id: rule?.id,
-          expectedVersion: rule?.version,
-          scope,
-          projectId: scope === 'global' ? null : projectId || null,
-          profileId: scope === 'role' ? profileId : null,
-          kind,
-          content,
-          source,
-          confirmed: true,
-        },
+        { ...payload, requestId: intent.requestIdForPayload(payload) },
         '规则新版本已保存，后续执行采用',
-      )
-    )
-      done();
+      );
+      if (result.ok) {
+        intent.clear();
+        done();
+      } else if (result.outcome === 'rejected') {
+        intent.clear();
+      }
+    } finally {
+      setSubmitting(false);
+      intent.end();
+    }
   }
   async function importFile(file?: File) {
     if (!file) return;
@@ -384,13 +455,14 @@ export function RuleForm({ state, busy, mutate, done, rule }: Common & { rule?: 
         <input required type="checkbox" checked={confirmed} onChange={(e) => setConfirmed(e.target.checked)} />
         我已检查内容与作用范围，确认将其保存为正式规则
       </label>
-      {actions(busy, rule ? '确认保存新版本' : '确认保存规则', !confirmed)}
+      {actions(busy || submitting, rule ? '确认保存新版本' : '确认保存规则', !confirmed)}
     </form>
   );
 }
 
 export function TaskForm({ state, busy, mutate, done }: Common) {
-  const [attemptScope] = useState(newRequestId);
+  const intent = useIdempotentIntent();
+  const [submitting, setSubmitting] = useState(false);
   const [projectId, setProjectId] = useState(state.projects[0]?.id || '');
   const [title, setTitle] = useState('');
   const [goal, setGoal] = useState('');
@@ -401,15 +473,25 @@ export function TaskForm({ state, busy, mutate, done }: Common) {
   const [reviewerIds, setReviewerIds] = useState<string[]>([]);
   async function submit(event: FormEvent) {
     event.preventDefault();
-    const payload = { projectId, title, goal, criteria, ownerId, reviewerIds };
-    if (
-      await mutate(
+    if (!intent.begin()) return;
+    setSubmitting(true);
+    try {
+      const payload = { projectId, title, goal, criteria, ownerId, reviewerIds };
+      const result = await mutate(
         '/api/tasks',
-        { ...payload, requestId: requestIdFor(`create-task:${attemptScope}`, payload) },
+        { ...payload, requestId: intent.requestIdForPayload(payload) },
         '任务已创建，可在详情中检查流程并启动',
-      )
-    )
-      done();
+      );
+      if (result.ok) {
+        intent.clear();
+        done();
+      } else if (result.outcome === 'rejected') {
+        intent.clear();
+      }
+    } finally {
+      setSubmitting(false);
+      intent.end();
+    }
   }
   return (
     <form onSubmit={submit}>
@@ -500,26 +582,38 @@ export function TaskForm({ state, busy, mutate, done }: Common) {
       <div className="callout">
         创建任务仅保存计划。启动时会检查目录、角色和工具能力；流程最多包含一次实现与两次复核。
       </div>
-      {actions(busy, '创建任务')}
+      {actions(busy || submitting, '创建任务')}
     </form>
   );
 }
 
 export function ReworkForm({ state, task, busy, mutate, done }: Common & { task: Task }) {
+  const intent = useIdempotentIntent();
+  const [submitting, setSubmitting] = useState(false);
   const [goal, setGoal] = useState(task.goal);
   const [criteria, setCriteria] = useState(task.criteria);
   const [ownerId, setOwnerId] = useState(task.ownerId);
   async function submit(event: FormEvent) {
     event.preventDefault();
-    const payload = { version: task.version, goal, criteria, ownerId };
-    if (
-      await mutate(
+    if (!intent.begin()) return;
+    setSubmitting(true);
+    try {
+      const payload = { version: task.version, goal, criteria, ownerId };
+      const result = await mutate(
         `/api/tasks/${task.id}/rework`,
-        { ...payload, requestId: requestIdFor(`rework:${task.id}`, payload) },
+        { ...payload, requestId: intent.requestIdForPayload(payload) },
         '返工要求已保存，新一轮执行需重新启动',
-      )
-    )
-      done();
+      );
+      if (result.ok) {
+        intent.clear();
+        done();
+      } else if (result.outcome === 'rejected') {
+        intent.clear();
+      }
+    } finally {
+      setSubmitting(false);
+      intent.end();
+    }
   }
   return (
     <form onSubmit={submit}>
@@ -544,7 +638,7 @@ export function ReworkForm({ state, task, busy, mutate, done }: Common & { task:
       <Field label="本轮验收条件">
         <textarea rows={4} required value={criteria} onChange={(e) => setCriteria(e.target.value)} maxLength={16000} />
       </Field>
-      {actions(busy, '确认新一轮要求')}
+      {actions(busy || submitting, '确认新一轮要求')}
     </form>
   );
 }

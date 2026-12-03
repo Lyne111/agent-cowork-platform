@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { RuleRevision } from '../../../packages/protocol/src/index.js';
-import { apiFetch, request, subscribeToChanges, type AppState, type Connection } from './api.js';
-import { ProjectForm, ProfileForm, RuleForm, TaskForm, ReworkForm, type Mutate } from './forms.js';
+import { ApiError, apiFetch, request, subscribeToChanges, type AppState, type Connection } from './api.js';
+import { ProjectForm, ProfileForm, RuleForm, TaskForm, ReworkForm, type Mutate, type MutateResult } from './forms.js';
 import { AcceptanceForm, TaskDetail } from './TaskDetail.js';
 import { Board } from './Board.js';
 import type { ModalState, Page } from './types.js';
@@ -321,6 +321,7 @@ export function App() {
   const disposedRef = useRef(false);
   const retryTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const retryDelayRef = useRef(500);
+  const inFlightRef = useRef(false);
 
   const clearRetryTimer = useCallback(() => {
     if (retryTimerRef.current !== undefined) {
@@ -428,18 +429,47 @@ export function App() {
     const timer = setTimeout(() => setNotice(''), 4500);
     return () => clearTimeout(timer);
   }, [notice]);
-  const mutate: Mutate = async (path, body, success = '操作已保存') => {
+  const mutate: Mutate = async (path, body, success = '操作已保存'): Promise<MutateResult> => {
+    if (inFlightRef.current) {
+      return { ok: false, outcome: 'rejected', error: '操作正在提交中，请稍候。' };
+    }
+    inFlightRef.current = true;
     setBusy(true);
     setError('');
+    let data: unknown;
     try {
-      await request(path, body);
-      await refresh();
-      setNotice(success);
-      return true;
+      data = await request(path, body);
     } catch (caught) {
-      setError(caught instanceof Error ? caught.message : '操作失败，请检查服务状态');
-      return false;
+      inFlightRef.current = false;
+      setBusy(false);
+      const isRejected = caught instanceof ApiError && caught.status >= 400 && caught.status < 500;
+      const message = caught instanceof Error ? caught.message : '操作失败，请检查服务状态';
+      setError(
+        isRejected ? message : `无法确认操作是否已保存（${message}）。如重试，系统将沿用同一次请求编号防止重复写入。`,
+      );
+      return {
+        ok: false,
+        outcome: isRejected ? 'rejected' : 'unknown',
+        error: message,
+        status: caught instanceof ApiError ? caught.status : undefined,
+        code: caught instanceof ApiError ? caught.code : undefined,
+      };
+    }
+
+    // 写请求已确认成功，阻止更早发出的旧快照覆盖本次变更，并单独处理状态刷新
+    minApplySeqRef.current = fetchSeqRef.current + 1;
+    try {
+      await refresh();
+      setRefreshError('');
+      setNotice(success);
+      return { ok: true, refreshed: true, data };
+    } catch (refreshCaught) {
+      const message = refreshCaught instanceof Error ? refreshCaught.message : '刷新最新状态失败';
+      const refreshMessage = `${success}，但刷新最新状态失败（${message}）。请点击「重试刷新」获取最新记录。`;
+      setRefreshError(refreshMessage);
+      return { ok: true, refreshed: false, data, refreshError: refreshMessage };
     } finally {
+      inFlightRef.current = false;
       setBusy(false);
     }
   };

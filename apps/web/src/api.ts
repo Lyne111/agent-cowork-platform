@@ -199,10 +199,3 @@ export function subscribeToChanges(
 export function newRequestId(): string {
   return crypto.randomUUID();
 }
-
-const requests = new Map<string, string>();
-export function requestIdFor(action: string, payload: unknown): string {
-  const key = action + JSON.stringify(payload);
-  if (!requests.has(key)) requests.set(key, newRequestId());
-  return requests.get(key)!;
-}

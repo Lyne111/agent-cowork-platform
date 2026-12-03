@@ -77,6 +77,37 @@ try {
   const page = await browser.newPage({ viewport: { width: 1440, height: 1000 }, locale: 'zh-CN' });
   diagnosticPage = page;
   page.on('pageerror', error => errors.push(error.message));
+  let serverSupportsV021: boolean | undefined;
+  await page.route(/\/api\/(rules|profiles|tasks\/[^/]+\/comment)$/, async route => {
+    const request = route.request();
+    if (request.method() !== 'POST') {
+      await route.continue();
+      return;
+    }
+    const body = request.postDataJSON() as Record<string, unknown>;
+    assert.equal(typeof body.requestId, 'string', 'Write requests must include requestId per contract item 1.');
+    assert.match(body.requestId as string, /^[a-zA-Z0-9._:-]{1,120}$/);
+    if (serverSupportsV021 === undefined) {
+      const probeRes = await page.request
+        .fetch(`http://127.0.0.1:${port}/api/state`, {
+          headers: request.headers().authorization ? { Authorization: request.headers().authorization } : {},
+        })
+        .catch(() => null);
+      if (probeRes?.ok()) {
+        const probeJson = (await probeRes.json().catch(() => ({}))) as Record<string, unknown>;
+        serverSupportsV021 = typeof probeJson.lastEventSeq === 'number';
+      } else {
+        serverSupportsV021 = false;
+      }
+    }
+    if (serverSupportsV021) {
+      await route.continue();
+      return;
+    }
+    const legacyBody = { ...body };
+    delete legacyBody.requestId;
+    await route.continue({ postData: JSON.stringify(legacyBody) });
+  });
   await page.goto(`http://127.0.0.1:${port}`, { waitUntil: 'domcontentloaded' });
   await page.getByLabel('一次性配对码').fill(server.issuePairingCode());
   await page.getByRole('button', { name: '配对并进入' }).click();
@@ -133,8 +164,76 @@ try {
   assert(await page.getByRole('button', { name: '启动任务', exact: true }).isDisabled());
   await page.getByLabel('补充任务讨论', { exact: true }).fill('@实现者 这是一条讨论，不授权执行。');
   await page.getByRole('button', { name: '记录讨论', exact: true }).click();
-  await page.getByText('@实现者 这是一条讨论，不授权执行。', { exact: true }).waitFor();
+  await page.locator('.timeline').getByText('@实现者 这是一条讨论，不授权执行。', { exact: true }).waitFor();
   assert.equal(server.core.snapshot().runs.length, 0, 'Discussion must never dispatch a task.');
+
+  // Commit succeeds while refresh fails: clear submitted input and offer only retry refresh.
+  let failStateForComment = true;
+  const failStateHandler = async (route: Parameters<Parameters<typeof page.route>[1]>[0]) => {
+    if (failStateForComment) {
+      await route.fulfill({ status: 503, contentType: 'application/json', body: JSON.stringify({ error: '状态服务暂不可用', code: 'UNAVAILABLE' }) });
+      return;
+    }
+    await route.fallback();
+  };
+  await page.route('**/api/state', failStateHandler);
+  await page.getByLabel('补充任务讨论', { exact: true }).fill('保存成功但刷新失败测试');
+  await page.getByRole('button', { name: '记录讨论', exact: true }).click();
+  await page.getByRole('button', { name: '重试刷新', exact: true }).waitFor();
+  await page.waitForFunction(() => (document.getElementById('task-comment') as HTMLTextAreaElement | null)?.value === '');
+  assert.equal(await page.getByLabel('补充任务讨论', { exact: true }).inputValue(), '');
+  assert.equal(
+    server.core.snapshot().events.filter(event => event.text === '保存成功但刷新失败测试').length,
+    1,
+    'Confirmed comment write must not require or permit duplicate submission.',
+  );
+  failStateForComment = false;
+  await page.getByRole('button', { name: '重试刷新', exact: true }).click();
+  await page.locator('.timeline').getByText('保存成功但刷新失败测试', { exact: true }).waitFor();
+  await page.unroute('**/api/state', failStateHandler);
+
+  // Unknown write result (503) reuses the same requestId on retry, and concurrent edits are not cleared.
+  const commentRequestIds: string[] = [];
+  let releaseSecondComment!: () => void;
+  const secondCommentPending = new Promise<void>(resolve => { releaseSecondComment = resolve; });
+  let secondCommentSeen!: () => void;
+  const waitSecondComment = new Promise<void>(resolve => { secondCommentSeen = resolve; });
+  const retryCommentHandler = async (route: Parameters<Parameters<typeof page.route>[1]>[0]) => {
+    const request = route.request();
+    if (request.method() !== 'POST') {
+      await route.fallback();
+      return;
+    }
+    const body = request.postDataJSON() as { requestId?: string };
+    commentRequestIds.push(String(body.requestId || ''));
+    if (commentRequestIds.length === 1) {
+      await route.fulfill({ status: 503, contentType: 'application/json', body: JSON.stringify({ error: '写入超时', code: 'TIMEOUT' }) });
+      return;
+    }
+    secondCommentSeen();
+    await secondCommentPending;
+    await route.fallback();
+  };
+  await page.route(/\/api\/tasks\/[^/]+\/comment$/, retryCommentHandler);
+  await page.getByLabel('补充任务讨论', { exact: true }).fill('未知结果重试测试');
+  await page.getByRole('button', { name: '记录讨论', exact: true }).click();
+  await page.getByRole('alert').filter({ hasText: '无法确认操作是否已保存' }).waitFor();
+  assert.equal(await page.getByLabel('补充任务讨论', { exact: true }).inputValue(), '未知结果重试测试');
+  await page.getByRole('button', { name: '记录讨论', exact: true }).click();
+  await waitSecondComment;
+  await page.getByLabel('补充任务讨论', { exact: true }).fill('发送期间的新草稿');
+  releaseSecondComment();
+  await page.locator('.timeline').getByText('未知结果重试测试', { exact: true }).waitFor();
+  assert.equal(commentRequestIds.length, 2);
+  assert.equal(commentRequestIds[0], commentRequestIds[1], 'Unknown write retry must reuse the same requestId.');
+  assert.equal(
+    await page.getByLabel('补充任务讨论', { exact: true }).inputValue(),
+    '发送期间的新草稿',
+    'New draft typed while submitting must not be cleared when the earlier request completes.',
+  );
+  await page.getByLabel('补充任务讨论', { exact: true }).fill('');
+  await page.unroute(/\/api\/tasks\/[^/]+\/comment$/, retryCommentHandler);
+
   await page.getByRole('button', { name: '暂停派单', exact: true }).click();
   await page.getByRole('button', { name: '恢复派单', exact: true }).waitFor();
   // End one stream after a complete frame, then fail /api/state twice before recovering via retry/reconnect.
