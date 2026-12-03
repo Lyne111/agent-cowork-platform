@@ -141,6 +141,90 @@ test('continue-artifact verifies the legacy freeze and resumes the original sibl
   } finally { await f.cleanup(); }
 });
 
+for (const scenario of ['valid after first skip', 'valid with first reviewer outstanding', 'missing verdict', 'empty verdict text', 'verdict write fails', 'verdict aborts transaction'] as const) {
+  test(`continued review receipt records the final outstanding decisions: ${scenario}`, async () => {
+    const valid = scenario.startsWith('valid');
+    const skipFirst = scenario !== 'valid with first reviewer outstanding';
+    let entered!: () => void;
+    let release!: () => void;
+    const started = new Promise<void>(resolve => { entered = resolve; });
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const sent: string[] = [];
+    const usage = { outputTokens: 7, source: 'peer fixture', complete: true };
+    const runtime: RuntimeAdapter = { supports: () => true, async submit(run, events) {
+      sent.push(run.id);
+      events.accepted();
+      entered();
+      await gate;
+      return { status: 'succeeded', evidence: 'Peer process exited successfully.', summary: 'Peer finished.', usage,
+        review: scenario === 'missing verdict' ? undefined : { verdict: 'pass', text: scenario === 'empty verdict text' ? ' ' : 'Reviewed by the peer.' } };
+    }, async cancel() {} };
+    const runtimes = { 'deepseek-harness': runtime, antigravity: runtime };
+    const f = await fixture(runtimes);
+    try {
+      const { task, artifact, reviewRuns } = await legacyVerdictFreeze(f, { detail: 'Review must be nonempty text (maximum 100000 characters).' });
+      const route = `/api/tasks/${task.id}`;
+      assert.equal((await f.post(`${route}/continue-artifact`, { requestId: 'continue-held', version: task.version, artifactId: artifact.id })).statusCode, 200);
+      await started;
+      if (skipFirst) {
+        const skipped = await f.post(`${route}/skip-review`, { artifactId: artifact.id, profileId: reviewRuns[0].profileId,
+          version: f.core.getTask(task.id).version, reason: '已人工核对第一位复核者的退出证据' });
+        assert.equal(skipped.statusCode, 200);
+      }
+      if (scenario === 'verdict write fails' || scenario === 'verdict aborts transaction') {
+        // Fail the audit insert after the review row was written.
+        const db = new Store(join(f.dataDir, 'workbench.sqlite'));
+        const rollback = scenario === 'verdict aborts transaction' ? 'ROLLBACK' : 'ABORT';
+        try { db.db.exec(`CREATE TRIGGER reject_verdict_event BEFORE INSERT ON events
+          WHEN json_extract(NEW.data, '$.type')='review.saved' BEGIN SELECT RAISE(${rollback}, 'Fixture cannot save verdict'); END;`); }
+        finally { db.close(); }
+      }
+      const before = f.core.snapshot();
+      assert.equal(before.tasks[0].status, 'running');
+      release();
+      await f.scheduler.idle();
+      const after = f.core.snapshot();
+      const outstanding = (skipFirst ? 0 : 1) + (valid ? 0 : 1);
+      const peer = f.core.getRun(reviewRuns[1].id);
+      assert.equal(peer.status, 'succeeded');
+      assert.equal(peer.evidence, 'Peer process exited successfully.');
+      assert.deepEqual(peer.usage, usage);
+      assert.equal(after.commands.find(command => command.runId === peer.id)?.status, 'finished');
+      assert.deepEqual(after.reviews.filter(review => !review.skipped).map(review => [review.runId, review.verdict, review.text]),
+        valid ? [[peer.id, 'pass', 'Reviewed by the peer.']] : []);
+      assert.equal(after.tasks[0].status, outstanding ? 'blocked' : 'awaiting_acceptance');
+      const events = f.core.eventsAfter(before.lastEventSeq);
+      assert.deepEqual(events.map(e => [e.type, e.runId]), [
+        ['run.succeeded', peer.id], [valid ? 'review.saved' : 'review.missing_verdict', peer.id],
+        ...(outstanding ? [['task.blocked', artifact.runId]] : []),
+      ]);
+      assert.equal(events[0].text, 'Peer finished.');
+      if (scenario === 'verdict write fails' || scenario === 'verdict aborts transaction') assert.match(events[1].text, /Fixture cannot save verdict/);
+      if (outstanding) assert.match(events.at(-1)!.text, new RegExp(`${outstanding} 位指定复核者`));
+      assert.equal(after.tasks[0].version, before.tasks[0].version + 1);
+      await f.app.close();
+
+      if (scenario === 'verdict write fails') {
+        // A previous build could persist the exit and missing verdict without a user-facing reason.
+        const db = new Store(join(f.dataDir, 'workbench.sqlite'));
+        try { db.db.prepare('DELETE FROM events WHERE id=?').run(events.at(-1)!.id); } finally { db.close(); }
+      }
+      const reopened = await buildServer({ dataDir: f.dataDir, probe: async () => [], runtimes });
+      try {
+        await reopened.scheduler.idle();
+        const recovered = reopened.core.snapshot();
+        assert.deepEqual(recovered.tasks, after.tasks);
+        assert.deepEqual(recovered.runs, after.runs);
+        assert.deepEqual(recovered.reviews, after.reviews);
+        const notices = recovered.events.filter(e => e.type === 'task.blocked' && e.runId === artifact.runId);
+        assert.deepEqual(notices.map(e => e.text), outstanding ? [events.at(-1)!.text] : []);
+        if (scenario !== 'verdict write fails') assert.deepEqual(recovered.events, after.events);
+        assert.deepEqual(sent, [peer.id]);
+      } finally { await reopened.app.close(); }
+    } finally { release(); await f.cleanup(); }
+  });
+}
+
 test('continue-artifact only resumes existing runs and accepts no user-supplied verdict', async () => {
   const sent: string[] = [];
   const runtime: RuntimeAdapter = { supports: () => true, async submit(run) {

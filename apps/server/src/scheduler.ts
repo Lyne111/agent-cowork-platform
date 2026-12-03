@@ -160,19 +160,18 @@ export class Scheduler {
       });
       if (this.closed) return;
       if (!result.evidence?.trim()) throw new Error('工具未提供终态证据，执行结果待核实。');
+      if (run.role === 'review' && result.status === 'succeeded') {
+        this.core.recordSuccessfulReview(run.id, result);
+        return;
+      }
       this.event(run, `run.${result.status}`, result.summary || result.evidence, { status: result.status, evidence: result.evidence, usage: result.usage });
       if (result.status !== 'succeeded') return;
-      if (run.role === 'implement') {
-        const captured = await (this.services.capture ?? captureArtifact)({ workspacePath: run.workspacePath, baseCommit: run.context.project.baseCommit, artifactRoot: join(this.dataDir, 'artifacts'), artifactId: randomUUID(), runId: run.id, summary: result.summary });
-        const verified = await verifyArtifact(captured.path, captured.artifactHash);
-        const diff = await readFile(verified.diffPath, 'utf8');
-        if (this.closed) return;
-        this.core.addArtifact({ runId: run.id, path: verified.path, hash: verified.artifactHash, files: verified.manifest,
-          summary: captured.summary, diff, baseCommit: verified.baseCommit }, verified.snapshotPath);
-      } else {
-        if (!result.review || !run.artifactId) throw new Error('复核执行没有返回有效意见。');
-        this.core.addReview({ runId: run.id, artifactId: run.artifactId, ...result.review });
-      }
+      const captured = await (this.services.capture ?? captureArtifact)({ workspacePath: run.workspacePath, baseCommit: run.context.project.baseCommit, artifactRoot: join(this.dataDir, 'artifacts'), artifactId: randomUUID(), runId: run.id, summary: result.summary });
+      const verified = await verifyArtifact(captured.path, captured.artifactHash);
+      const diff = await readFile(verified.diffPath, 'utf8');
+      if (this.closed) return;
+      this.core.addArtifact({ runId: run.id, path: verified.path, hash: verified.artifactHash, files: verified.manifest,
+        summary: captured.summary, diff, baseCommit: verified.baseCommit }, verified.snapshotPath);
     } catch (error) {
       if (this.closed) return;
       const message = error instanceof Error ? error.message : '执行发生错误。';

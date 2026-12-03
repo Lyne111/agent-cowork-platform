@@ -153,6 +153,21 @@ test('a queued review skip loses to a claim and rolls back invalid decisions', t
   assert.equal(f.core.snapshot().reviews.length, 1);
 });
 
+test('the last review receipt after cancellation preserves exit evidence without requesting a decision', t => {
+  const f = fixture(t);
+  const task = f.task(['harness-reviewer']);
+  const writer = f.queue(task);
+  f.core.claimNext(); f.finish(writer); f.artifact(writer);
+  const review = f.core.claimNext()!;
+  f.core.requestStop(task.id, true);
+  const cursor = f.core.snapshot().lastEventSeq;
+  f.core.recordSuccessfulReview(review.id, { evidence: 'Original exit.', review: { verdict: 'pass', text: 'Late opinion.' } });
+  assert.equal(f.core.getTask(task.id).status, 'cancelled');
+  assert.equal(f.core.getRun(review.id).evidence, 'Original exit.');
+  assert.deepEqual(f.core.snapshot().reviews, []);
+  assert.deepEqual(f.core.eventsAfter(cursor).map(event => event.type), ['run.succeeded']);
+});
+
 test('fixed artifact reviews lead to user-only acceptance; model objections are preserved',t=>{
   const f=fixture(t);const task=f.task(['harness-reviewer','antigravity-checker']);const run=f.queue(task);f.core.claimNext();f.finish(run);const artifact=f.artifact(run);
   assert.equal(f.core.getTask(task.id).status,'running');

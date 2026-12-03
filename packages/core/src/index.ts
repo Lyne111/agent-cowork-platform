@@ -13,6 +13,9 @@ const id = () => randomUUID();
 const providers: Provider[] = ['codex','antigravity','deepseek-harness'];
 type ContinueArtifactInput = { requestId: string; taskId: string; expectedVersion: number; artifactId: string };
 type VerifiedArtifact = { runId: string; baseCommit: string; artifactHash: string };
+type ReviewOpinion = Pick<Review, 'verdict' | 'text'>;
+type ReviewInput = ReviewOpinion & { runId: string; artifactId: string };
+type SuccessfulReviewReceipt = { evidence: string; summary?: string; usage?: RunEventInput['usage']; review?: ReviewOpinion };
 type StopAllState = { intentActive: boolean; retryableTasks: number; retryableRuns: number };
 type StateSnapshot = Omit<Snapshot, 'tasks'> & {
   tasks: (Task & { continuable?: boolean })[];
@@ -151,29 +154,34 @@ export class Core {
     });
   }
   recordEvent(input: RunEventInput): Event {
-    return this.store.transaction(()=>{
-      const previous=this.store.eventById(text(input.id,'Event id',300));
-      if(previous) { assert(previous.payloadHash===hash(input),'EVENT_CONFLICT','Event id was reused with different content.');return previous; }
-      let run=this.getRun(input.runId); const task=this.getTask(run.taskId);
-      assert(['agent','tool','system'].includes(input.source),'INVALID_SOURCE','Run events cannot impersonate the user.',403);
-      const event=this.log(task,text(input.type,'Event type',200),input.source,input.text,run.id,input.id,input.nativeId??null,hash(input));
-      const stale=run.flow!==task.flow||run.ownerGeneration!==task.ownerGeneration;
-      if(stale||terminal(run.status)) return event; // Retain late evidence without changing current state.
-      const next=input.status;
-      if(next) assert(input.source==='tool'||(input.source==='system'&&next==='unverified'),'INVALID_SOURCE','Only tool evidence can advance execution status.',403);
-      if(next&&next!==run.status) {
-        assert(transitions[run.status].includes(next),'INVALID_TRANSITION',`Cannot move execution from ${run.status} to ${next}.`);
-        if(terminal(next)) assert(input.source==='tool'&&typeof input.evidence==='string'&&input.evidence.trim().length>0,'EVIDENCE_REQUIRED','A verified tool result is required for terminal status.');
-        if(run.status==='stopping'&&next!=='unverified') assert(terminal(next),'STOP_PENDING','Stop is still pending.');
-      }
-      if(input.usage) assert(input.source==='tool'&&[input.usage.inputTokens,input.usage.outputTokens].every(n=>n===undefined||(Number.isFinite(n)&&n>=0)),'INVALID_USAGE','Usage needs nonnegative tool-provided counts.',400);
-      run={...run,status:next??run.status,nativeSessionId:input.nativeSessionId??run.nativeSessionId,nativeTurnId:input.nativeTurnId??run.nativeTurnId,evidence:input.evidence??run.evidence,usage:input.usage??run.usage,error:next==='failed'?input.text:run.error,updatedAt:now()};
-      this.store.put('runs',run);
-      if(['accepted','running','waiting_user'].includes(run.status)) this.commandStatus(run.id,'accepted');
-      if(run.status==='unverified') {this.commandStatus(run.id,'unverified');this.expireRequests(run.id);this.bump(task,{frozen:true,freezeReason:task.freezeReason??'recovery',status:'blocked'});}
-      if(terminal(run.status)) {this.commandStatus(run.id,'finished');this.expireRequests(run.id);}
-      this.refreshTask(task.id);return event;
+    return this.store.transaction(() => {
+      const { event, updated } = this.applyRunEvent(input);
+      if (updated) this.refreshTask(event.taskId);
+      return event;
     });
+  }
+  private applyRunEvent(input: RunEventInput): { event: Event; updated: boolean } {
+    const previous=this.store.eventById(text(input.id,'Event id',300));
+    if(previous) { assert(previous.payloadHash===hash(input),'EVENT_CONFLICT','Event id was reused with different content.');return { event: previous, updated: false }; }
+    let run=this.getRun(input.runId); const task=this.getTask(run.taskId);
+    assert(['agent','tool','system'].includes(input.source),'INVALID_SOURCE','Run events cannot impersonate the user.',403);
+    const event=this.log(task,text(input.type,'Event type',200),input.source,input.text,run.id,input.id,input.nativeId??null,hash(input));
+    const stale=run.flow!==task.flow||run.ownerGeneration!==task.ownerGeneration;
+    if(stale||terminal(run.status)) return { event, updated: false }; // Retain late evidence without changing current state.
+    const next=input.status;
+    if(next) assert(input.source==='tool'||(input.source==='system'&&next==='unverified'),'INVALID_SOURCE','Only tool evidence can advance execution status.',403);
+    if(next&&next!==run.status) {
+      assert(transitions[run.status].includes(next),'INVALID_TRANSITION',`Cannot move execution from ${run.status} to ${next}.`);
+      if(terminal(next)) assert(input.source==='tool'&&typeof input.evidence==='string'&&input.evidence.trim().length>0,'EVIDENCE_REQUIRED','A verified tool result is required for terminal status.');
+      if(run.status==='stopping'&&next!=='unverified') assert(terminal(next),'STOP_PENDING','Stop is still pending.');
+    }
+    if(input.usage) assert(input.source==='tool'&&[input.usage.inputTokens,input.usage.outputTokens].every(n=>n===undefined||(Number.isFinite(n)&&n>=0)),'INVALID_USAGE','Usage needs nonnegative tool-provided counts.',400);
+    run={...run,status:next??run.status,nativeSessionId:input.nativeSessionId??run.nativeSessionId,nativeTurnId:input.nativeTurnId??run.nativeTurnId,evidence:input.evidence??run.evidence,usage:input.usage??run.usage,error:next==='failed'?input.text:run.error,updatedAt:now()};
+    this.store.put('runs',run);
+    if(['accepted','running','waiting_user'].includes(run.status)) this.commandStatus(run.id,'accepted');
+    if(run.status==='unverified') {this.commandStatus(run.id,'unverified');this.expireRequests(run.id);this.bump(task,{frozen:true,freezeReason:task.freezeReason??'recovery',status:'blocked'});}
+    if(terminal(run.status)) {this.commandStatus(run.id,'finished');this.expireRequests(run.id);}
+    return { event, updated: true };
   }
   confirmResult(input: { runId: string; status: 'succeeded'|'failed'|'stopped'; evidence: string; text?: string; eventId?: string }): Run {
     this.recordEvent({id:input.eventId??id(),runId:input.runId,type:'run.result',source:'tool',text:input.text??input.status,status:input.status,evidence:input.evidence});return this.getRun(input.runId);
@@ -326,16 +334,62 @@ export class Core {
       this.refreshTask(task.id);
     });
   }
-  /** Only the trusted runtime's verdict for this run belongs in review.saved. */
-  addReview(input: { runId: string; artifactId: string; verdict: Review['verdict']; text: string }): Review {
-    return this.store.transaction(()=>{
-      const run=this.getRun(input.runId);const task=this.getTask(run.taskId);
-      assert(run.role==='review'&&run.status==='succeeded','RUN_NOT_SUCCESSFUL','Review requires a successful review execution.');
-      assert(input.artifactId===run.artifactId&&task.artifactId===input.artifactId&&run.flow===task.flow&&!task.frozen,'STALE_ARTIFACT','Review does not match the active artifact.');
-      assert(['pass','changes_requested'].includes(input.verdict),'INVALID_REVIEW','Unknown review verdict.',400);
-      assert(!this.store.all<Review>('reviews').some(r=>r.runId===run.id),'REVIEW_EXISTS','Review was already submitted.');
-      const review:Review={...input,text:text(input.text,'Review'),id:id(),taskId:task.id,profileId:run.profileId,createdAt:now()};this.store.put('reviews',review);this.log(task,'review.saved','agent',review.text,run.id);this.refreshTask(task.id);return review;
+  recordSuccessfulReview(runId: string, receipt: SuccessfulReviewReceipt): Event {
+    const input: RunEventInput = { id: id(), runId, type: 'run.succeeded', source: 'tool', text: receipt.summary || receipt.evidence,
+      status: 'succeeded', evidence: receipt.evidence, usage: receipt.usage };
+    let reason = '复核执行没有返回有效意见。';
+    if (receipt.review) {
+      try { return this.commitReviewReceipt(input, { opinion: receipt.review }); }
+      catch (error) { reason = error instanceof Error ? error.message : '保存复核意见失败。'; }
+    }
+    // A failed verdict write can roll back the entire SQLite transaction. Commit the verified exit independently.
+    return this.commitReviewReceipt(input, { reason });
+  }
+  private commitReviewReceipt(input: RunEventInput, outcome: { opinion: ReviewOpinion } | { reason: string }): Event {
+    return this.store.transaction(() => {
+      const { event, updated } = this.applyRunEvent(input);
+      const run = this.getRun(input.runId);
+      const task = this.getTask(run.taskId);
+      assert(run.role === 'review', 'INVALID_ROLE', 'Only a review execution can return a review receipt.', 400);
+      if (run.status !== 'succeeded' || run.flow !== task.flow || run.ownerGeneration !== task.ownerGeneration
+          || ['completed', 'cancelled'].includes(task.status)) return event;
+      if (task.cancelRequested) {
+        this.refreshTask(task.id);
+        if (this.getTask(task.id).status === 'cancelled') return event;
+      }
+      if (!updated && this.store.forTask<Review>('reviews', task.id)
+        .some(review => review.artifactId === run.artifactId && review.profileId === run.profileId)) return event;
+
+      if ('opinion' in outcome) {
+        assert(run.artifactId, 'INVALID_REVIEW', '复核执行缺少对应成果。');
+        this.saveReview({ runId: run.id, artifactId: run.artifactId, verdict: outcome.opinion.verdict, text: outcome.opinion.text });
+      } else {
+        this.log(task, 'review.missing_verdict', 'tool', `复核已结束，未保存有效意见。${outcome.reason}`, run.id);
+      }
+      this.refreshTask(task.id);
+      return event;
     });
+  }
+  /** Only the trusted runtime's verdict for this run belongs in review.saved. */
+  addReview(input: ReviewInput): Review {
+    return this.store.transaction(() => {
+      const review = this.saveReview(input);
+      this.refreshTask(review.taskId);
+      return review;
+    });
+  }
+  private saveReview(input: ReviewInput): Review {
+    const run = this.getRun(input.runId);
+    const task = this.getTask(run.taskId);
+    assert(run.role === 'review' && run.status === 'succeeded', 'RUN_NOT_SUCCESSFUL', 'Review requires a successful review execution.');
+    assert(input.artifactId === run.artifactId && task.artifactId === input.artifactId && run.flow === task.flow && !task.frozen,
+      'STALE_ARTIFACT', 'Review does not match the active artifact.');
+    assert(['pass', 'changes_requested'].includes(input.verdict), 'INVALID_REVIEW', 'Unknown review verdict.', 400);
+    assert(!this.store.forTask<Review>('reviews', task.id).some(r => r.runId === run.id), 'REVIEW_EXISTS', 'Review was already submitted.');
+    const review: Review = { ...input, text: text(input.text, 'Review'), id: id(), taskId: task.id, profileId: run.profileId, createdAt: now() };
+    this.store.put('reviews', review);
+    this.log(task, 'review.saved', 'agent', review.text, run.id);
+    return review;
   }
   async continueArtifact(input: ContinueArtifactInput, verify: (artifact: Artifact) => Promise<VerifiedArtifact>): Promise<Task> {
     const replay = this.previousResult<Task>('continue_artifact', input);
