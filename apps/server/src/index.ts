@@ -1,4 +1,4 @@
-import Fastify, { type FastifyReply } from 'fastify';
+import Fastify, { type FastifyReply, type FastifyRequest } from 'fastify';
 import fastifyStatic from '@fastify/static';
 import { createHash } from 'node:crypto';
 import { mkdir, realpath } from 'node:fs/promises';
@@ -26,6 +26,23 @@ export interface ServerOptions {
 function contains(parent: string, child: string) {
   const rel = relative(parent, child);
   return rel === '' || (rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
+}
+
+function isHtmlNavigation(request: FastifyRequest): boolean {
+  if (request.method !== 'GET' && request.method !== 'HEAD') return false;
+  const mode = request.headers['sec-fetch-mode'];
+  const destination = request.headers['sec-fetch-dest'];
+  if (mode && mode !== 'navigate') return false;
+  if (destination && !['document', 'frame', 'iframe'].includes(String(destination))) return false;
+  let pathname: string;
+  try { pathname = decodeURIComponent(request.url.split('?', 1)[0]); }
+  catch { return false; }
+  if (/^\/(api|assets)(\/|$)/.test(pathname) || basename(pathname).includes('.')) return false;
+  return (request.headers.accept ?? '').split(',').some(range => {
+    const type = range.split(';', 1)[0].trim().toLowerCase();
+    const quality = /;\s*q\s*=\s*([^;]*)/i.exec(range);
+    return type === 'text/html' && (!quality || Number(quality[1]) > 0);
+  });
 }
 
 function sendError(error: unknown, reply: FastifyReply): void {
@@ -252,7 +269,7 @@ export async function buildServer(options: ServerOptions) {
     app.get('/', async () => { throw new HttpError('WEB_NOT_BUILT', '网页尚未构建。请在项目目录执行 npm run build，然后重新启动。', 503); });
   }
   app.setNotFoundHandler(async (request, reply) => {
-    if (webBuilt && !/^\/api(?:[/?]|$)/.test(request.url)) return reply.sendFile('index.html');
+    if (webBuilt && isHtmlNavigation(request)) return reply.sendFile('index.html');
     throw new HttpError('NOT_FOUND', '请求的资源不存在。', 404);
   });
   app.addHook('preClose', async () => {

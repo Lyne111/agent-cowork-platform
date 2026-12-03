@@ -704,10 +704,44 @@ test('HTTP errors use the same code and message envelope with or without the bui
         check(failed, 500, 'INTERNAL_ERROR');
         assert.doesNotMatch(failed.body, /Private diagnostic/);
         if (!built) check(await server.app.inject({ url: '/', headers }), 503, 'WEB_NOT_BUILT');
-        else assert.equal((await server.app.inject({ url: '/client-route', headers })).statusCode, 200);
+        else assert.equal((await server.app.inject({ url: '/client-route', headers: { ...headers, accept: 'text/html' } })).statusCode, 200);
       } finally { await server.app.close(); }
     }
   } finally { await removeFixture(root); }
+});
+
+test('SPA fallback serves HTML navigations and reports missing resources and write routes as JSON errors', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'acw-navigation-'));
+  const webDir = join(root, 'web');
+  await mkdir(join(webDir, 'assets'), { recursive: true });
+  const html = '<!doctype html><title>Fixture SPA</title>';
+  await writeFile(join(webDir, 'index.html'), html);
+  await writeFile(join(webDir, 'assets', 'app.js'), '/* existing asset */');
+  const server = await buildServer({ dataDir: join(root, 'data'), webDir, probe: async () => [] });
+  try {
+    const headers = { host, accept: 'text/html,application/xhtml+xml;q=0.8,*/*;q=0.7', 'sec-fetch-mode': 'navigate', 'sec-fetch-dest': 'document' };
+    const navigation = await server.app.inject({ url: '/client-route/child?from=app.js', headers });
+    assert.equal(navigation.statusCode, 200);
+    assert.equal(navigation.body, html);
+    assert.equal((await server.app.inject({ url: '/assets/app.js', headers: { host } })).body, '/* existing asset */');
+    const missing = (response: { statusCode: number; json(): { error: string; code: string } }) => {
+      assert.equal(response.statusCode, 404);
+      assert.deepEqual(Object.keys(response.json()).sort(), ['code', 'error']);
+      assert.equal(response.json().code, 'NOT_FOUND');
+      assert.equal(typeof response.json().error, 'string');
+    };
+    for (const url of ['/assets/bundle-not-present.js', '/assets/absent', '/missing.css?v=3', '/favicon.ico', '/api/unknown']) {
+      missing(await server.app.inject({ url, headers }));
+    }
+    for (const accept of ['', '*/*', 'application/json', 'text/html;q=0, */*;q=1']) {
+      missing(await server.app.inject({ url: '/retired-route', headers: { host, accept } }));
+    }
+    missing(await server.app.inject({ url: '/retired-route', headers: { ...headers, 'sec-fetch-mode': 'cors', 'sec-fetch-dest': 'empty' } }));
+    for (const method of ['POST', 'PUT', 'PATCH', 'DELETE'] as const) {
+      missing(await server.app.inject({ method, url: '/retired-route', headers, payload: {} }));
+    }
+    missing(await server.app.inject({ method: 'POST', url: '/retired-route', headers }));
+  } finally { await server.app.close(); await removeFixture(root); }
 });
 
 test('requests received during server close get a structured 503', async () => {
