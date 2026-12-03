@@ -13,7 +13,13 @@ const id = () => randomUUID();
 const providers: Provider[] = ['codex','antigravity','deepseek-harness'];
 type ContinueArtifactInput = { requestId: string; taskId: string; expectedVersion: number; artifactId: string };
 type VerifiedArtifact = { runId: string; baseCommit: string; artifactHash: string };
-type StateSnapshot = Omit<Snapshot, 'tasks'> & { tasks: (Task & { continuable?: boolean })[]; queueBlocks: Record<string, QueueBlock>; lastEventSeq: number };
+type StopAllState = { intentActive: boolean; retryableTasks: number; retryableRuns: number };
+type StateSnapshot = Omit<Snapshot, 'tasks'> & {
+  tasks: (Task & { continuable?: boolean })[];
+  queueBlocks: Record<string, QueueBlock>;
+  lastEventSeq: number;
+  stopAll: StopAllState;
+};
 
 export class Core {
   private readonly store: Store;
@@ -24,13 +30,16 @@ export class Core {
   }
   close(): void { this.store.close(); }
   snapshot(available?: (run: Run) => boolean): StateSnapshot {
-    const state = this.store.transaction<Snapshot>(() => ({
-      projects: this.store.all('projects'), profiles: this.store.all('profiles'), rules: this.store.all('rules'),
-      tasks: this.store.all('tasks'), runs: this.store.all('runs'), commands: this.store.all('commands'),
-      events: this.store.eventsAfter(0), artifacts: this.store.all('artifacts'), reviews: this.store.all('reviews'),
-      approvals: this.store.all('approvals'), questions: this.store.all('questions'), acceptances: this.store.all('acceptances'),
-      paused: this.store.setting('paused', false),
-    }), 'read');
+    const state = this.store.transaction<Snapshot & { stopAll: StopAllState }>(() => {
+      const runs = this.store.all<Run>('runs');
+      return {
+        projects: this.store.all('projects'), profiles: this.store.all('profiles'), rules: this.store.all('rules'),
+        tasks: this.store.all('tasks'), runs, commands: this.store.all('commands'),
+        events: this.store.eventsAfter(0), artifacts: this.store.all('artifacts'), reviews: this.store.all('reviews'),
+        approvals: this.store.all('approvals'), questions: this.store.all('questions'), acceptances: this.store.all('acceptances'),
+        paused: this.store.setting('paused', false), stopAll: this.stopTargets(runs).state,
+      };
+    }, 'read');
     const tasks = new Map(state.tasks.map(task => [task.id, task]));
     const profiles = new Map(state.profiles.map(profile => [profile.id, profile]));
     const queueBlocks: Record<string, QueueBlock> = {};
@@ -194,24 +203,43 @@ export class Core {
       return paused;
     });
   }
-  requestStopAll(): Run[][] {
-    return this.store.transaction(() => {
-      const scope = this.store.setting<string[][] | null>('stopScope', null);
-      if (scope !== null) {
-        return scope.map(group => group.map(id => this.getRun(id)).filter(run => !terminal(run.status)));
-      }
-      this.setPaused(true);
-      const active = this.store.all<Run>('runs').filter(run => !terminal(run.status));
-      const groups = new Map<string, string[]>();
+  private stopTargets(runs: Run[]): { groups: Run[][]; state: StopAllState } {
+    const scope = this.store.setting<string[][] | null>('stopScope', null);
+    const active = runs.filter(run => !terminal(run.status));
+    let groups: Run[][];
+    if (scope === null) {
+      const byTask = new Map<string, Run[]>();
       for (const run of active) {
-        const group = groups.get(run.taskId);
-        if (group) group.push(run.id);
-        else groups.set(run.taskId, [run.id]);
+        const group = byTask.get(run.taskId);
+        if (group) group.push(run);
+        else byTask.set(run.taskId, [run]);
       }
-      this.store.setSetting('stopScope', [...groups.values()]);
-      return Array.from(groups.keys(), taskId => this.requestStop(taskId));
+      groups = [...byTask.values()];
+    } else {
+      // Retain the original task groups even after every run in one of them has ended.
+      const byId = new Map(active.map(run => [run.id, run]));
+      groups = scope.map(ids => ids.map(id => byId.get(id)).filter(run => run !== undefined));
+    }
+    const state = {
+      intentActive: scope !== null,
+      retryableTasks: groups.filter(group => group.length > 0).length,
+      retryableRuns: groups.reduce((total, group) => total + group.length, 0),
+    };
+    return { groups, state };
+  }
+  requestStopAllWithCount(): { groups: Run[][]; affectedRuns: number } {
+    return this.store.transaction(() => {
+      const { groups, state } = this.stopTargets(this.store.all<Run>('runs'));
+      // requestStop ends queued runs immediately and omits them from the returned groups.
+      const affectedRuns = state.retryableRuns;
+      if (state.intentActive) return { groups, affectedRuns };
+      this.store.setSetting('stopScope', groups.map(group => group.map(run => run.id)));
+      this.store.setSetting('paused', true);
+      this.markGlobalChange();
+      return { groups: groups.map(group => this.requestStop(group[0].taskId)), affectedRuns };
     });
   }
+  requestStopAll(): Run[][] { return this.requestStopAllWithCount().groups; }
   stopAll(): Run[] { return this.requestStopAll().flat(); }
   /** The scheduler still owns preparation and has not called the native runtime. */
   stopBeforeSubmit(runId: string, reason: string): void {

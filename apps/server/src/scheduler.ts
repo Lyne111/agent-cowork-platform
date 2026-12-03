@@ -228,9 +228,9 @@ export class Scheduler {
   }
 
   async stopAll() {
-    const groups = this.core.requestStopAll();
-    for (const run of groups.flat()) this.cancelActive(run);
-    return groups;
+    const result = this.core.requestStopAllWithCount();
+    for (const run of result.groups.flat()) this.cancelActive(run);
+    return result;
   }
 
   async close() {

@@ -642,8 +642,50 @@ for (const change of ['disable profile', 'lose capability', 'freeze task', 'clos
   });
 }
 
+test('global stop counts task groups and includes queued runs stopped immediately and unverified retries after restart', async () => {
+  const f = await fixture();
+  try {
+    const { task, artifact, snapshot } = await legacyHandoff(f);
+    for (const id of task.reviewerIds) {
+      const profile = f.core.getProfile(id);
+      f.core.saveProfile({ ...profile, enabled: true, expectedVersion: profile.version });
+    }
+    f.core.enqueueMissingReviews(artifact, snapshot.snapshotPath);
+    const sending = f.core.claimNext()!;
+    const queued = f.core.snapshot().runs.find(run => run.status === 'queued')!;
+    const stopState = async () => (await f.app.inject({ url: '/api/state', headers: f.headers })).json().stopAll;
+    await f.post('/api/control/pause', { paused: true });
+    assert.deepEqual(await stopState(), { intentActive: false, retryableTasks: 1, retryableRuns: 2 });
+    const first = await f.post('/api/control/stop-all', {});
+    assert.equal(first.statusCode, 200);
+    assert.equal(first.json().affectedRuns, 2);
+    assert.deepEqual(first.json().groups, [[f.core.getRun(sending.id)]]);
+    assert.equal(f.core.getRun(queued.id).status, 'stopped');
+    assert.deepEqual(await stopState(), { intentActive: true, retryableTasks: 1, retryableRuns: 1 });
+    await f.app.close();
+
+    const server = await buildServer({ dataDir: f.dataDir, probe: async () => [] });
+    try {
+      const headers = await pairHeaders(server);
+      const post = (url: string, payload: Record<string, unknown>) => server.app.inject({ method: 'POST', url, headers, payload });
+      const state = async () => (await server.app.inject({ url: '/api/state', headers })).json().stopAll;
+      assert.equal(server.core.getRun(sending.id).status, 'unverified');
+      assert.deepEqual(await state(), { intentActive: true, retryableTasks: 1, retryableRuns: 1 });
+      const retry = await post('/api/control/stop-all', {});
+      assert.deepEqual(retry.json(), { groups: [[server.core.getRun(sending.id)]], affectedRuns: 1 });
+      const reconciled = await post(`/api/runs/${sending.id}/reconcile`, { status: 'stopped', evidence: 'Checked original tool exit.' });
+      assert.equal(reconciled.statusCode, 200);
+      assert.deepEqual(await state(), { intentActive: true, retryableTasks: 0, retryableRuns: 0 });
+      assert.deepEqual((await post('/api/control/stop-all', {})).json(), { groups: [[]], affectedRuns: 0 });
+      await post('/api/control/pause', { paused: false });
+      assert.deepEqual(await state(), { intentActive: false, retryableTasks: 0, retryableRuns: 0 });
+    } finally { await server.app.close(); }
+  } finally { await f.cleanup(); }
+});
+
 test('retrying global stop after artifact capture preserves the review until resume', async () => {
   const f = await fixture();
+  const stopState = async () => (await f.app.inject({ url: '/api/state', headers: f.headers })).json().stopAll;
   let reviews = 0;
   const runtime: RuntimeAdapter = {
     supports: () => true,
@@ -656,19 +698,33 @@ test('retrying global stop after artifact capture preserves the review until res
     async cancel() { assert.fail('Terminal writer must not be cancelled.'); },
   };
   const scheduler: Scheduler = new Scheduler(f.core, f.dataDir, { codex: runtime, 'deepseek-harness': runtime }, {
-    capture: async input => { assert.deepEqual(await scheduler.stopAll(), []); return captureArtifact(input); },
+    capture: async input => {
+      assert.deepEqual(await stopState(), { intentActive: false, retryableTasks: 1, retryableRuns: 1 });
+      const first = await f.post('/api/control/stop-all', {});
+      assert.equal(first.statusCode, 200);
+      assert.equal(first.json().affectedRuns, 1);
+      return captureArtifact(input);
+    },
   });
   try {
     const project = f.core.addProject({ name: '项目', path: f.projectPath, baseCommit: git(f.projectPath, 'rev-parse', 'HEAD') });
     const task = f.core.createTask({ requestId: 'create', projectId: project.id, title: 'task', goal: 'goal', criteria: 'review', ownerId: 'codex-implementer', reviewerIds: ['harness-reviewer'] });
     f.core.enqueueTask({ requestId: 'start', taskId: task.id, expectedVersion: task.version, workspacePath: join(f.dataDir, 'workspaces', 'capture') });
+    const other = f.core.createTask({ requestId: 'other', projectId: project.id, title: 'other', goal: 'goal', criteria: 'review', ownerId: 'codex-implementer' });
+    const stopped = f.core.enqueueTask({ requestId: 'other-start', taskId: other.id, expectedVersion: other.version, workspacePath: join(f.dataDir, 'workspaces', 'other') });
+    assert.deepEqual(await stopState(), { intentActive: false, retryableTasks: 2, retryableRuns: 2 });
     scheduler.kick(); await scheduler.idle();
     assert.equal(f.core.snapshot().artifacts.length, 1);
+    assert.equal(f.core.getRun(stopped.id).status, 'stopped');
     assert.equal(f.core.snapshot().runs.at(-1)?.status, 'queued');
-    assert.deepEqual(await scheduler.stopAll(), []);
+    assert.deepEqual(await stopState(), { intentActive: true, retryableTasks: 0, retryableRuns: 0 });
+    const retry = await f.post('/api/control/stop-all', {});
+    assert.equal(retry.statusCode, 200);
+    assert.equal(retry.json().affectedRuns, 0);
     assert.equal(f.core.snapshot().runs.at(-1)?.status, 'queued');
     assert.equal(reviews, 0);
     f.core.setPaused(false);
+    assert.deepEqual(await stopState(), { intentActive: false, retryableTasks: 1, retryableRuns: 1 });
     scheduler.kick(); await scheduler.idle();
     assert.equal(reviews, 1);
     assert.equal(f.core.getTask(task.id).status, 'awaiting_acceptance');
@@ -1079,7 +1135,9 @@ test('global writes notify connected SSE readers without consuming a task event 
     await globalWrite('/api/rules', { ...rule, id: revision.id, expectedVersion: revision.version, content: '第二版' });
     await globalWrite('/api/control/pause', { paused: true });
     await globalWrite('/api/control/pause', { paused: false });
-    await globalWrite('/api/control/stop-all', {});
+    await globalWrite('/api/control/pause', { paused: true });
+    assert.deepEqual(await globalWrite('/api/control/stop-all', {}), { groups: [], affectedRuns: 0 });
+    assert.deepEqual(f.core.snapshot().stopAll, { intentActive: true, retryableTasks: 0, retryableRuns: 0 });
     assert.deepEqual(f.core.eventsAfter(0), []);
     const task = f.core.createTask({ requestId: 'stream', projectId: project.id, title: 'task', goal: 'goal', criteria: 'done', ownerId: 'codex-implementer' });
     const change = await frame();
@@ -1137,7 +1195,7 @@ test('stop returns persisted stopping intent even when native cancellation does 
     const draft = f.core.createTask({ requestId: 'draft', projectId: project.id, title: 'draft', goal: 'later', criteria: 'review', ownerId: 'codex-implementer' });
     const again = await f.post('/api/control/stop-all', {});
     assert.equal(again.statusCode, 200);
-    assert.deepEqual(again.json(), [response.json()]);
+    assert.deepEqual(again.json(), { groups: [response.json()], affectedRuns: 1 });
     assert.equal(cancellations, 1);
     assert.deepEqual(f.core.getTask(draft.id), draft);
     complete(); await f.scheduler.idle();
