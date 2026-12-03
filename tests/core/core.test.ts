@@ -110,6 +110,22 @@ test('global stop only freezes tasks with unfinished runs and reuses the same in
   assert.equal(f.core.claimNext(), null);
 });
 
+test('a stop scope survives restart and resume starts a fresh scope even after ordinary pause', t => {
+  const f = fixture(t);
+  const first = f.queue(f.task());
+  f.core.setPaused(true);
+  f.core.stopAll();
+  assert.equal(f.core.getRun(first.id).status, 'stopped');
+  const later = f.queue(f.task());
+  f.restart();
+  f.core.stopAll();
+  assert.equal(f.core.getRun(later.id).status, 'queued');
+  assert.equal(f.core.getTask(later.taskId).frozen, false);
+  f.core.setPaused(false);
+  f.core.stopAll();
+  assert.equal(f.core.getRun(later.id).status, 'stopped');
+});
+
 test('cancel intent stays blocked until original execution ends; unsent runs cancel immediately',t=>{
   const f=fixture(t);const task=f.task();const run=f.queue(task);f.core.claimNext();f.core.requestStop(task.id,true);
   assert.equal(f.core.getTask(task.id).status,'blocked');f.core.confirmResult({runId:run.id,status:'stopped',evidence:'Confirmed process exit'});assert.equal(f.core.getTask(task.id).status,'cancelled');

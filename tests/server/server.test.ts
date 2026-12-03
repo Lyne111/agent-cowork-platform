@@ -244,7 +244,7 @@ test('a live review with no verdict leaves other reviewers and manual resolution
   } finally { await f.cleanup(); }
 });
 
-test('global stop during artifact capture preserves the result and defers the new review until resume', async () => {
+test('retrying global stop after artifact capture preserves the review until resume', async () => {
   const f = await fixture();
   let reviews = 0;
   const runtime: RuntimeAdapter = {
@@ -266,6 +266,8 @@ test('global stop during artifact capture preserves the result and defers the ne
     f.core.enqueueTask({ requestId: 'start', taskId: task.id, expectedVersion: task.version, workspacePath: join(f.dataDir, 'workspaces', 'capture') });
     scheduler.kick(); await scheduler.idle();
     assert.equal(f.core.snapshot().artifacts.length, 1);
+    assert.equal(f.core.snapshot().runs.at(-1)?.status, 'queued');
+    assert.deepEqual(await scheduler.stopAll(), []);
     assert.equal(f.core.snapshot().runs.at(-1)?.status, 'queued');
     assert.equal(reviews, 0);
     f.core.setPaused(false);

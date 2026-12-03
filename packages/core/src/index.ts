@@ -155,13 +155,30 @@ export class Core {
       return this.taskRuns(taskId).filter(r=>!terminal(r.status));
     });
   }
-  setPaused(paused: boolean): boolean { assert(typeof paused==='boolean','INVALID_INPUT','paused must be boolean.',400);return this.store.transaction(()=>{this.store.setSetting('paused',paused);return paused;}); }
+  setPaused(paused: boolean): boolean {
+    assert(typeof paused === 'boolean', 'INVALID_INPUT', 'paused must be boolean.', 400);
+    return this.store.transaction(() => {
+      this.store.setSetting('paused', paused);
+      if (!paused) this.store.setSetting('stopScope', null);
+      return paused;
+    });
+  }
   requestStopAll(): Run[][] {
     return this.store.transaction(() => {
+      const scope = this.store.setting<string[][] | null>('stopScope', null);
+      if (scope !== null) {
+        return scope.map(group => group.map(id => this.getRun(id)).filter(run => !terminal(run.status)));
+      }
       this.setPaused(true);
       const active = this.store.all<Run>('runs').filter(run => !terminal(run.status));
-      const tasks = new Set(active.map(run => run.taskId));
-      return Array.from(tasks, taskId => this.requestStop(taskId));
+      const groups = new Map<string, string[]>();
+      for (const run of active) {
+        const group = groups.get(run.taskId);
+        if (group) group.push(run.id);
+        else groups.set(run.taskId, [run.id]);
+      }
+      this.store.setSetting('stopScope', [...groups.values()]);
+      return Array.from(groups.keys(), taskId => this.requestStop(taskId));
     });
   }
   stopAll(): Run[] { return this.requestStopAll().flat(); }
