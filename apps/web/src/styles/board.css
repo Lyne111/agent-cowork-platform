@@ -414,6 +414,9 @@
 .task-row:hover {
   background: var(--surface-alt);
 }
+.task-row:focus-visible {
+  outline-offset: -2px;
+}
 .task-row-title {
   display: flex;
   flex-direction: column;
@@ -431,4 +434,13 @@
 .task-row-title small {
   color: var(--text-muted);
   font-size: var(--fs-xs);
+}
+.task-row-title small,
+.task-row-owner,
+.task-row-reviewers,
+.task-row-time {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }

@@ -247,6 +247,12 @@
   background: var(--surface-alt);
   margin-top: 15px;
 }
+.decision-card.focused-target,
+.artifact-card.focused-target {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+  outline: none;
+}
 .decision-card > p {
   font-size: var(--fs-base);
   color: var(--warning);

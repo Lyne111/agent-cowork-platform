@@ -1,8 +1,21 @@
-import { useMemo, useState, type FormEvent } from 'react';
+import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import type { Artifact, Question, Run, Task } from '../../../packages/protocol/src/index.js';
-import { apiFetch, requestIdFor, type AppState } from './api.js';
-import type { Mutate } from './forms.js';
-import { downloadBlob, Empty, Field, Icon, providerLabels, sourceLabels, Status, time } from './ui.js';
+import { apiFetch, type AppState, type QueueBlock, type WebTask } from './api.js';
+import { formatTaskTarget, shortTaskId, summarizeExcerpt, useIdempotentIntent, type Mutate } from './forms.js';
+import type { TaskFocusTarget } from './types.js';
+import {
+  downloadBlob,
+  Empty,
+  Field,
+  Icon,
+  providerLabels,
+  queueBlockLabels,
+  runLabels,
+  sourceLabels,
+  Status,
+  taskLabels,
+  time,
+} from './ui.js';
 
 const LARGE_DIFF_BYTES = 100 * 1024;
 const LARGE_DIFF_LINES = 1500;
@@ -35,41 +48,96 @@ export function startBlockReason(state: AppState, task: Task): string | null {
   return null;
 }
 
-function QuestionBox({ question, busy, mutate }: { question: Question; busy: boolean; mutate: Mutate }) {
+function QuestionBox({
+  question,
+  busy,
+  mutate,
+  focused = false,
+}: {
+  question: Question;
+  busy: boolean;
+  mutate: Mutate;
+  focused?: boolean;
+}) {
+  const intent = useIdempotentIntent();
+  const [submitting, setSubmitting] = useState(false);
   const [answer, setAnswer] = useState('');
   async function submit(event: FormEvent) {
     event.preventDefault();
-    await mutate(`/api/questions/${question.id}/respond`, { answer }, '回答已保存并提交回传');
+    if (!intent.begin()) return;
+    const submittedAnswer = answer;
+    setSubmitting(true);
+    try {
+      const result = await mutate(
+        `/api/questions/${question.id}/respond`,
+        { answer: submittedAnswer },
+        '回答已保存并提交回传',
+      );
+      if (result.ok) {
+        setAnswer((current) => (current === submittedAnswer ? '' : current));
+      }
+    } finally {
+      setSubmitting(false);
+      intent.end();
+    }
   }
   return (
-    <form className="decision-card" onSubmit={submit}>
+    <form
+      className={`decision-card${focused ? ' focused-target' : ''}`}
+      data-focus-id={`question:${question.id}`}
+      onSubmit={submit}
+    >
       <span className="eyebrow">等待你的回答</span>
       <p>{question.prompt}</p>
       <Field label="回答">
         <textarea required rows={3} value={answer} onChange={(e) => setAnswer(e.target.value)} maxLength={16000} />
       </Field>
-      <button className="button primary small" type="submit" disabled={busy || !answer.trim()}>
+      <button className="button primary small" type="submit" disabled={busy || submitting || !answer.trim()}>
         提交回答
       </button>
     </form>
   );
 }
 
-function ReconcileRunBox({ run, busy, mutate }: { run: Run; busy: boolean; mutate: Mutate }) {
+function ReconcileRunBox({
+  run,
+  busy,
+  mutate,
+  focused = false,
+}: {
+  run: Run;
+  busy: boolean;
+  mutate: Mutate;
+  focused?: boolean;
+}) {
+  const intent = useIdempotentIntent();
+  const [submitting, setSubmitting] = useState(false);
   const [evidence, setEvidence] = useState('');
   const trimmed = evidence.trim();
-  const invalid = busy || !trimmed || trimmed.length > 2000;
+  const invalid = busy || submitting || !trimmed || trimmed.length > 2000;
   async function reconcile(status: 'stopped' | 'failed') {
-    if (invalid) return;
-    const ok = await mutate(
-      `/api/runs/${encodeURIComponent(run.id)}/reconcile`,
-      { status, evidence: trimmed },
-      status === 'stopped' ? '已核对并确认原执行已停止' : '已核对并将原执行标记为失败',
-    );
-    if (ok) setEvidence('');
+    if (invalid || !intent.begin()) return;
+    setSubmitting(true);
+    try {
+      const result = await mutate(
+        `/api/runs/${encodeURIComponent(run.id)}/reconcile`,
+        { status, evidence: trimmed },
+        status === 'stopped' ? '已核对并确认原执行已停止' : '已核对并将原执行标记为失败',
+      );
+      if (result.ok) {
+        setEvidence((current) => (current.trim() === trimmed ? '' : current));
+      }
+    } finally {
+      setSubmitting(false);
+      intent.end();
+    }
   }
   return (
-    <form className="decision-card" onSubmit={(event) => event.preventDefault()}>
+    <form
+      className={`decision-card${focused ? ' focused-target' : ''}`}
+      data-focus-id={`unverified:${run.id}`}
+      onSubmit={(event) => event.preventDefault()}
+    >
       <span className="eyebrow">
         执行待核实 · {run.role === 'implement' ? '实现执行' : '复核执行'}（{providerLabels[run.provider]}）
       </span>
@@ -129,67 +197,183 @@ function ReconcileRunBox({ run, busy, mutate }: { run: Run; busy: boolean; mutat
   );
 }
 
+type SkipDraft = {
+  version: number;
+  artifactId: string;
+  artifactVersion?: number;
+  profileId: string;
+  reason: string;
+};
+
 function SkipReviewBox({
   task,
+  artifactVersion,
   profileId,
   name,
-  failedStatus,
+  queuedRun,
+  queueBlock,
+  endedStatus,
   busy,
   mutate,
 }: {
   task: Task;
+  artifactVersion?: number;
   profileId: string;
   name: string;
-  failedStatus?: 'failed' | 'stopped';
+  queuedRun?: Run;
+  queueBlock?: QueueBlock;
+  endedStatus?: 'succeeded' | 'failed' | 'stopped';
   busy: boolean;
   mutate: Mutate;
 }) {
-  const [reason, setReason] = useState('');
-  const [expanded, setExpanded] = useState(false);
+  const intent = useIdempotentIntent();
+  const [submitting, setSubmitting] = useState(false);
+  /** 将跳过原因与展开时锁定的任务版本/成果/复核者绑定；收起即整份丢弃，避免旧草稿串用到新成果。 */
+  const [draft, setDraft] = useState<SkipDraft | null>(null);
+
+  const expanded = draft !== null;
+  const artifactChanged = draft !== null && draft.artifactId !== task.artifactId;
+  const versionChanged = draft !== null && draft.version !== task.version;
+  const reviewerChanged = draft !== null && draft.profileId !== profileId;
+  const stale = artifactChanged || versionChanged || reviewerChanged;
+
+  function toggleExpand() {
+    if (draft) {
+      setDraft(null);
+    } else if (task.artifactId) {
+      setDraft({
+        version: task.version,
+        artifactId: task.artifactId,
+        artifactVersion,
+        profileId,
+        reason: '',
+      });
+    }
+  }
+
+  function reconfirmTarget() {
+    if (!task.artifactId) return;
+    setDraft({
+      version: task.version,
+      artifactId: task.artifactId,
+      artifactVersion,
+      profileId,
+      reason: '',
+    });
+  }
+
   async function submit(event: FormEvent) {
     event.preventDefault();
-    await mutate(
-      `/api/tasks/${task.id}/skip-review`,
-      { version: task.version, profileId, artifactId: task.artifactId, reason },
-      '已记录跳过复核的决定，仍需用户验收成果',
-    );
+    if (!draft || stale || !intent.begin()) return;
+    setSubmitting(true);
+    try {
+      const submittedReason = draft.reason;
+      const result = await mutate(
+        `/api/tasks/${task.id}/skip-review`,
+        {
+          version: draft.version,
+          profileId: draft.profileId,
+          artifactId: draft.artifactId,
+          reason: submittedReason,
+        },
+        '已记录跳过复核的决定，仍需用户验收成果',
+      );
+      if (result.ok) {
+        setDraft(null);
+      }
+    } finally {
+      setSubmitting(false);
+      intent.end();
+    }
   }
-  const heading = failedStatus
-    ? `${name} 的复核执行${failedStatus === 'failed' ? '失败' : '已停止'}，未能提交复核意见`
-    : `${name} 尚未提交当前成果的复核`;
+  const heading = queuedRun
+    ? queueBlock
+      ? `${name} 的复核执行正在排队，当前无法领取`
+      : `${name} 的复核执行正在排队等待派发`
+    : endedStatus === 'succeeded'
+      ? `${name} 的复核执行已结束，但未返回复核意见`
+      : endedStatus
+        ? `${name} 的复核执行${endedStatus === 'failed' ? '失败' : '已停止'}，未能提交复核意见`
+        : `${name} 尚未提交当前成果的复核`;
   return (
     <div className="decision-card">
       <div className="row-between">
-        <strong className="small-text">{heading}</strong>
-        <button className="text-button" onClick={() => setExpanded(!expanded)}>
+        <div>
+          <strong className="small-text">{heading}</strong>
+          <div>
+            <small className="muted">
+              当前成果 v{artifactVersion ?? '?'} · 任务 v{task.version}
+            </small>
+          </div>
+        </div>
+        <button type="button" className="text-button" onClick={toggleExpand}>
           {expanded ? '收起' : '记录跳过决定'}
         </button>
       </div>
-      {expanded && (
+      {queueBlock && (
+        <div className="callout warning">
+          暂不能领取（{queueBlockLabels[queueBlock.code] || queueBlock.code}）：{queueBlock.message}
+        </div>
+      )}
+      {expanded && draft && (
         <form onSubmit={submit}>
-          <p className="form-intro">
-            只有你可以明确跳过此复核。决定与原因会保留在历史中，不会标记为复核通过，也不会自动验收成果。
-          </p>
-          <Field label="跳过原因">
-            <textarea
-              rows={2}
-              required
-              value={reason}
-              onChange={(e) => setReason(e.target.value)}
-              maxLength={2000}
-              placeholder="说明为何在缺少该复核意见的情况下继续进入验收，或建议改用「确认返工」。"
-            />
-          </Field>
-          <button type="submit" className="button small subtle" disabled={busy || !reason.trim()}>
-            确认跳过这位复核者
-          </button>
+          <fieldset className="form-fieldset" disabled={busy || submitting}>
+            <p className="form-intro">
+              本次跳过将固定记录针对 <strong>成果 v{draft.artifactVersion ?? '?'}</strong>（任务 v{draft.version}
+              ）的决定
+              {queuedRun ? '。该复核仍在排队中、尚未发送给工具；确认跳过将同时结束该排队执行，' : '，'}
+              不会标记为复核通过，也不会自动验收成果。
+            </p>
+            {stale && (
+              <div className="callout warning" role="alert">
+                <div>
+                  {artifactChanged
+                    ? `成果已更新为 v${artifactVersion ?? '?'}（任务 v${task.version}），此前针对成果 v${draft.artifactVersion ?? '?'} 的跳过决定已失效，请重新确认并填写原因。`
+                    : reviewerChanged
+                      ? '目标复核者已变更，原跳过决定已失效，请重新确认并填写原因。'
+                      : `任务版本已从 v${draft.version} 变更为 v${task.version}（成果 v${artifactVersion ?? '?'}），原跳过决定已失效，请重新确认并填写原因。`}
+                </div>
+                <div className="diff-guard-actions">
+                  <button type="button" className="button small subtle" onClick={reconfirmTarget}>
+                    {artifactChanged ? `按最新成果 v${artifactVersion ?? '?'} 重新填写` : '按最新任务状态重新填写'}
+                  </button>
+                </div>
+              </div>
+            )}
+            <Field label="跳过原因">
+              <textarea
+                rows={2}
+                required
+                disabled={busy || submitting || stale}
+                value={draft.reason}
+                onChange={(e) => setDraft((current) => (current ? { ...current, reason: e.target.value } : null))}
+                maxLength={2000}
+                placeholder="说明为何在缺少该复核意见的情况下继续进入验收，或建议改用「确认返工」。"
+              />
+            </Field>
+            <button
+              type="submit"
+              className="button small subtle"
+              disabled={busy || submitting || stale || !draft.reason.trim()}
+            >
+              确认跳过这位复核者
+            </button>
+          </fieldset>
         </form>
       )}
     </div>
   );
 }
 
-function ArtifactCard({ artifact, current }: { artifact: Artifact; current: boolean }) {
+function ArtifactCard({
+  artifact,
+  current,
+  focused = false,
+}: {
+  artifact: Artifact;
+  current: boolean;
+  focused?: boolean;
+}) {
   const [showDiff, setShowDiff] = useState(false);
   const [diffMode, setDiffMode] = useState<'collapsed' | 'preview' | 'full'>('collapsed');
   const [preview, setPreview] = useState<{ path: string; text: string } | null>(null);
@@ -241,7 +425,11 @@ function ArtifactCard({ artifact, current }: { artifact: Artifact; current: bool
     }
   }
   return (
-    <article className="artifact-card">
+    <article
+      className={`artifact-card${focused ? ' focused-target' : ''}`}
+      data-focus-id={`acceptance:${artifact.id}`}
+      tabIndex={-1}
+    >
       <div className="row-between">
         <h4>
           <Icon name="document" />
@@ -352,25 +540,46 @@ function ArtifactCard({ artifact, current }: { artifact: Artifact; current: bool
   );
 }
 
+/** 对齐服务端 Core.skipReview 范围：仅匹配当前流程、负责人代次与成果版本的复核执行。 */
+function isCurrentReviewRun(run: Run, task: Task): boolean {
+  return (
+    run.role === 'review' &&
+    run.flow === task.flow &&
+    run.ownerGeneration === task.ownerGeneration &&
+    run.artifactId === task.artifactId
+  );
+}
+
 export function TaskDetail({
   state,
   task,
+  focus,
   busy,
   mutate,
   openAccept,
   openRework,
+  openContinueArtifact,
   toProjects,
 }: {
   state: AppState;
-  task: Task;
+  task: WebTask;
+  focus?: TaskFocusTarget;
   busy: boolean;
   mutate: Mutate;
   openAccept: () => void;
   openRework: () => void;
+  openContinueArtifact: () => void;
   toProjects: () => void;
 }) {
   const [tab, setTab] = useState<'activity' | 'artifacts' | 'context'>('activity');
+  const [dismissedFocusKey, setDismissedFocusKey] = useState('');
+  const lastAutoTabKeyRef = useRef('');
+  const handledFocusKeyRef = useRef('');
   const [comment, setComment] = useState('');
+  const commentIntent = useIdempotentIntent();
+  const startIntent = useIdempotentIntent();
+  const [commentSubmitting, setCommentSubmitting] = useState(false);
+  const [startSubmitting, setStartSubmitting] = useState(false);
   const project = state.projects.find((project) => project.id === task.projectId);
   const owner = state.profiles.find((profile) => profile.id === task.ownerId);
   const runs = state.runs.filter((run) => run.taskId === task.id);
@@ -384,9 +593,12 @@ export function TaskDetail({
   const unverifiedRuns = runs.filter((run) => run.status === 'unverified');
   const stoppingRuns = runs.filter((run) => run.status === 'stopping');
   const currentFlowRuns = runs.filter((run) => run.flow === task.flow);
+  const blockedQueuedReviews = currentFlowRuns.filter(
+    (run) => isCurrentReviewRun(run, task) && run.status === 'queued' && Boolean(state.queueBlocks?.[run.id]),
+  );
   const failedReviewRuns = currentFlowRuns.filter(
     (run) =>
-      run.role === 'review' &&
+      isCurrentReviewRun(run, task) &&
       ['succeeded', 'failed', 'stopped'].includes(run.status) &&
       !reviews.some((review) => review.artifactId === task.artifactId && review.profileId === run.profileId),
   );
@@ -399,21 +611,160 @@ export function TaskDetail({
       !reviews.some((review) => review.artifactId === task.artifactId && review.profileId === id),
   );
   const freezeMessage = task.freezeReason === 'error' && events.find((event) => event.type === 'task.blocked')?.text;
+  const currentArtifact = task.artifactId ? artifacts.find((artifact) => artifact.id === task.artifactId) : undefined;
+  /** 提取当前成果实现执行对应的最新系统级 task.blocked 说明，避免误展示实现未交付兜底文案。 */
+  const artifactBlockedMessage =
+    !task.frozen && task.status === 'blocked' && currentArtifact
+      ? events.find(
+          (event) =>
+            event.type === 'task.blocked' && event.source === 'system' && event.runId === currentArtifact.runId,
+        )?.text
+      : undefined;
   const blocked = startBlockReason(state, task);
   const hasActive = runs.some((run) => !['succeeded', 'failed', 'stopped'].includes(run.status));
   const canStart = task.status === 'pending' && !hasActive;
+  const canContinueArtifact =
+    task.continuable === true && Boolean(task.artifactId) && !['completed', 'cancelled'].includes(task.status);
   const attentionCount = approvals.length + questions.length + unverifiedRuns.length;
+
+  const focusKey = focus ? `${focus.kind}:${focus.id}` : '';
+  const focusState = useMemo<{ valid: boolean; notice?: string; openArtifacts?: boolean }>(() => {
+    if (!focus) return { valid: false };
+    if (focus.kind === 'approval') {
+      const record = state.approvals.find((item) => item.taskId === task.id && item.id === focus.id);
+      if (!record) return { valid: false, notice: '该原生审批请求已不存在，可能已被清理或不属于当前任务。' };
+      if (record.status === 'answered') return { valid: false, notice: '该原生审批请求已处理完成，无需重复操作。' };
+      if (record.status === 'expired')
+        return { valid: false, notice: '该原生审批请求已过期失效，对应执行可能已结束或待核实。' };
+      return { valid: true };
+    }
+    if (focus.kind === 'question') {
+      const record = state.questions.find((item) => item.taskId === task.id && item.id === focus.id);
+      if (!record) return { valid: false, notice: '该提问请求已不存在，可能已被清理或不属于当前任务。' };
+      if (record.status === 'answered') return { valid: false, notice: '该提问已经回答，无需重复提交。' };
+      if (record.status === 'expired')
+        return { valid: false, notice: '该提问已过期失效，对应执行可能已停止、结束或待核实。' };
+      return { valid: true };
+    }
+    if (focus.kind === 'unverified') {
+      const record = runs.find((item) => item.id === focus.id);
+      if (!record) return { valid: false, notice: '对应的待核实执行记录已不存在。' };
+      if (record.status !== 'unverified') {
+        return {
+          valid: false,
+          notice: `该执行记录不再处于待核实状态（当前状态：${runLabels[record.status] || record.status}）。`,
+        };
+      }
+      return { valid: true };
+    }
+    const artifactRecord = artifacts.find((item) => item.id === focus.id);
+    const openArtifacts = Boolean(artifactRecord);
+    if (task.status === 'awaiting_acceptance' && task.artifactId === focus.id && artifactRecord) {
+      return { valid: true, openArtifacts: true };
+    }
+    if (task.status === 'completed') {
+      return { valid: false, openArtifacts, notice: '该成果已完成验收，任务已关闭。' };
+    }
+    if (task.artifactId && task.artifactId !== focus.id) {
+      return { valid: false, openArtifacts, notice: '指向的成果版本已被新版成果替代，请核对当前最新成果。' };
+    }
+    if (!artifactRecord) {
+      return { valid: false, notice: '指向的成果记录不存在或尚未提交。' };
+    }
+    return {
+      valid: false,
+      openArtifacts,
+      notice: `当前任务状态（${taskLabels[task.status]}）暂不处于该成果待验收阶段。`,
+    };
+  }, [focus, state.approvals, state.questions, task.id, task.status, task.artifactId, runs, artifacts]);
+
+  useEffect(() => {
+    if (!focusKey) {
+      lastAutoTabKeyRef.current = '';
+      handledFocusKeyRef.current = '';
+      return;
+    }
+    if (focusState.openArtifacts && lastAutoTabKeyRef.current !== focusKey) {
+      lastAutoTabKeyRef.current = focusKey;
+      if (tab !== 'artifacts') {
+        setTab('artifacts');
+        return;
+      }
+    }
+    if (!focusState.valid || handledFocusKeyRef.current === focusKey) return;
+    const container = document.querySelector<HTMLElement>(`[data-focus-id="${CSS.escape(focusKey)}"]`);
+    if (!container) return;
+    handledFocusKeyRef.current = focusKey;
+    container.scrollIntoView({ block: 'center', behavior: 'smooth' });
+    const target =
+      focus?.kind === 'question' || focus?.kind === 'unverified'
+        ? container.querySelector<HTMLElement>('textarea')
+        : focus?.kind === 'approval'
+          ? container.querySelector<HTMLElement>('button')
+          : container;
+    target?.focus({ preventScroll: true });
+  }, [focusKey, focus?.kind, focusState.valid, focusState.openArtifacts, tab]);
+
+  // 无论是页面按钮直接重提，还是通过工作台横幅重试确认成功，均仅在输入仍等于已提交正文时清稿
+  useEffect(() => {
+    const commentPath = `/api/tasks/${task.id}/comment`;
+    return commentIntent.subscribeSettled(({ path, body, result }) => {
+      if (!result.ok || path !== commentPath || !body || typeof body !== 'object') return;
+      const submittedText = (body as { text?: unknown }).text;
+      if (typeof submittedText !== 'string') return;
+      setComment((current) => (current === submittedText ? '' : current));
+    });
+  }, [commentIntent.subscribeSettled, task.id]);
+
   async function addComment(event: FormEvent) {
     event.preventDefault();
-    if (await mutate(`/api/tasks/${task.id}/comment`, { text: comment }, '讨论记录已保存')) setComment('');
+    if (!commentIntent.begin()) return;
+    const submittedText = comment;
+    setCommentSubmitting(true);
+    try {
+      const path = `/api/tasks/${task.id}/comment`;
+      const payload = { text: submittedText };
+      const excerpt = summarizeExcerpt(submittedText);
+      const result = await mutate(
+        path,
+        { ...payload, requestId: commentIntent.requestIdForPayload(path, payload) },
+        '讨论记录已保存',
+        {
+          label: '保存讨论记录',
+          targetSummary: excerpt ? `${formatTaskTarget(state, task)}：“${excerpt}”` : formatTaskTarget(state, task),
+        },
+      );
+      if (result.ok) {
+        commentIntent.clear();
+        // 仅当输入框内容仍与本次已提交内容一致时清空，保留发送期间继续输入的新草稿
+        setComment((current) => (current === submittedText ? '' : current));
+      } else if (result.outcome === 'rejected') {
+        commentIntent.clear();
+      }
+    } finally {
+      setCommentSubmitting(false);
+      commentIntent.end();
+    }
   }
   async function start() {
-    const payload = { version: task.version };
-    await mutate(
-      `/api/tasks/${task.id}/start`,
-      { ...payload, requestId: requestIdFor(`start:${task.id}`, payload) },
-      '已请求启动，执行状态以工具回执为准',
-    );
+    if (!startIntent.begin()) return;
+    setStartSubmitting(true);
+    try {
+      const path = `/api/tasks/${task.id}/start`;
+      const payload = { version: task.version };
+      const result = await mutate(
+        path,
+        { ...payload, requestId: startIntent.requestIdForPayload(path, payload) },
+        '已请求启动，执行状态以工具回执为准',
+        { label: '请求启动任务', targetSummary: `${formatTaskTarget(state, task)}（v${task.version}）` },
+      );
+      if (result.ok || result.outcome === 'rejected') {
+        startIntent.clear();
+      }
+    } finally {
+      setStartSubmitting(false);
+      startIntent.end();
+    }
   }
   return (
     <div className="detail-layout">
@@ -439,7 +790,7 @@ export function TaskDetail({
               <button
                 className="button primary"
                 onClick={() => void start()}
-                disabled={busy || !!blocked}
+                disabled={busy || startSubmitting || !!blocked}
                 title={blocked || undefined}
               >
                 <Icon name="play" size={16} />
@@ -460,6 +811,12 @@ export function TaskDetail({
               <button className="button primary" disabled={busy} onClick={openAccept}>
                 <Icon name="check" size={17} />
                 验收当前成果
+              </button>
+            )}
+            {canContinueArtifact && (
+              <button className="button primary" disabled={busy} onClick={openContinueArtifact}>
+                <Icon name="check" size={17} />
+                核对并继续当前成果
               </button>
             )}
             {!hasActive && ['pending', 'blocked', 'awaiting_acceptance'].includes(task.status) && (
@@ -499,6 +856,7 @@ export function TaskDetail({
                 (unverifiedRuns.length > 0
                   ? '存在待核实执行，后续派单已冻结。请先在下方“需要你处理”区域核对原执行状态；确认结束前，工作区占用将继续保留。'
                   : '后续派单已冻结。确认执行结束前，工作区占用将继续保留。')}
+              {canContinueArtifact && ' 若确认保留当前成果，可点击「核对并继续当前成果」核对并解除此次错误冻结。'}
             </div>
           )}
           {stoppingRuns.length > 0 && !unverifiedRuns.length && (
@@ -506,19 +864,31 @@ export function TaskDetail({
               正在向原生工具请求停止当前执行；收到工具终态回执或人工核对前，不会发起新的派单。
             </div>
           )}
-          {!hasActive && task.status === 'blocked' && !task.frozen && failedReviewRuns.length > 0 && (
+          {task.status === 'blocked' && !task.frozen && artifactBlockedMessage && (
             <div className="callout warning">
-              复核执行已结束但缺少意见（
-              {failedReviewRuns
-                .map((run) => state.profiles.find((profile) => profile.id === run.profileId)?.name || '复核者')
-                .join('、')}
-              ）。请前往「成果与复核」记录跳过决定以继续验收，或点击「确认返工」开启新一轮执行。{' '}
+              {artifactBlockedMessage}{' '}
               <button type="button" className="text-button" onClick={() => setTab('artifacts')}>
                 前往成果与复核
               </button>
             </div>
           )}
-          {task.artifactId && !task.frozen && pausedReviewers.length > 0 && (
+          {!hasActive &&
+            task.status === 'blocked' &&
+            !task.frozen &&
+            !artifactBlockedMessage &&
+            failedReviewRuns.length > 0 && (
+              <div className="callout warning">
+                复核执行已结束但缺少意见（
+                {failedReviewRuns
+                  .map((run) => state.profiles.find((profile) => profile.id === run.profileId)?.name || '复核者')
+                  .join('、')}
+                ）。请前往「成果与复核」记录跳过决定以继续验收，或点击「确认返工」开启新一轮执行。{' '}
+                <button type="button" className="text-button" onClick={() => setTab('artifacts')}>
+                  前往成果与复核
+                </button>
+              </div>
+            )}
+          {task.artifactId && !task.frozen && !artifactBlockedMessage && pausedReviewers.length > 0 && (
             <div className="callout warning">
               指定的复核者已停用。可以重新启用角色继续复核，或在“成果与复核”中记录跳过原因。{' '}
               <button className="text-button" onClick={toProjects}>
@@ -529,6 +899,7 @@ export function TaskDetail({
           {!hasActive &&
             task.status === 'blocked' &&
             !task.frozen &&
+            !artifactBlockedMessage &&
             pausedReviewers.length === 0 &&
             failedReviewRuns.length === 0 && (
               <div className="callout warning">
@@ -538,12 +909,41 @@ export function TaskDetail({
                 </button>
               </div>
             )}
+          {!task.frozen && blockedQueuedReviews.length > 0 && (
+            <div className="callout warning">
+              <div>
+                有 {blockedQueuedReviews.length} 项排队中的复核暂时无法被领取：
+                {blockedQueuedReviews
+                  .map((run) => {
+                    const block = state.queueBlocks?.[run.id];
+                    const reviewerName =
+                      state.profiles.find((profile) => profile.id === run.profileId)?.name || '复核者';
+                    return `${reviewerName}（${queueBlockLabels[block?.code || ''] || block?.code || '不可领取'}：${block?.message || ''}）`;
+                  })
+                  .join('；')}
+                。
+              </div>
+              <button type="button" className="text-button" onClick={() => setTab('artifacts')}>
+                前往成果与复核处理
+              </button>
+            </div>
+          )}
           {task.status === 'awaiting_acceptance' && changesRequestedReviews.length > 0 && (
             <div className="callout warning">
               已有复核者给出“建议修改”意见。请先查看「成果与复核」中的具体反馈；若采纳修改意见请点击「确认返工」，若确认可接受仍可直接点击「验收当前成果」。{' '}
               <button type="button" className="text-button" onClick={() => setTab('artifacts')}>
                 查看复核意见
               </button>
+            </div>
+          )}
+          {focusState.notice && dismissedFocusKey !== focusKey && (
+            <div className="callout warning" role="status">
+              <div className="row-between">
+                <span>{focusState.notice}</span>
+                <button type="button" className="text-button" onClick={() => setDismissedFocusKey(focusKey)}>
+                  关闭提示
+                </button>
+              </div>
             </div>
           )}
         </section>
@@ -557,10 +957,20 @@ export function TaskDetail({
               <span className="count">{attentionCount}</span>
             </div>
             {unverifiedRuns.map((run) => (
-              <ReconcileRunBox key={run.id} run={run} busy={busy} mutate={mutate} />
+              <ReconcileRunBox
+                key={run.id}
+                run={run}
+                busy={busy}
+                mutate={mutate}
+                focused={focus?.kind === 'unverified' && focus.id === run.id}
+              />
             ))}
             {approvals.map((approval) => (
-              <div className="decision-card" key={approval.id}>
+              <div
+                className={`decision-card${focus?.kind === 'approval' && focus.id === approval.id ? ' focused-target' : ''}`}
+                data-focus-id={`approval:${approval.id}`}
+                key={approval.id}
+              >
                 <span className="eyebrow">原生审批 · {approval.kind}</span>
                 <p className="preserve-text">{approval.prompt}</p>
                 <div className="button-row">
@@ -585,7 +995,13 @@ export function TaskDetail({
               </div>
             ))}
             {questions.map((question) => (
-              <QuestionBox key={question.id} question={question} busy={busy} mutate={mutate} />
+              <QuestionBox
+                key={question.id}
+                question={question}
+                busy={busy}
+                mutate={mutate}
+                focused={focus?.kind === 'question' && focus.id === question.id}
+              />
             ))}
           </section>
         )}
@@ -629,7 +1045,7 @@ export function TaskDetail({
                   <button
                     type="submit"
                     className="button small subtle"
-                    disabled={busy || !comment.trim()}
+                    disabled={busy || commentSubmitting || !comment.trim()}
                     title={comment.trim() ? undefined : '先输入讨论内容'}
                   >
                     记录讨论
@@ -662,7 +1078,12 @@ export function TaskDetail({
                 <Empty title="成果尚未提交">成果将保存为固定版本，连同文件清单、哈希与执行证据一起交给复核者。</Empty>
               ) : (
                 artifacts.map((artifact) => (
-                  <ArtifactCard key={artifact.id} artifact={artifact} current={artifact.id === task.artifactId} />
+                  <ArtifactCard
+                    key={artifact.id}
+                    artifact={artifact}
+                    current={artifact.id === task.artifactId}
+                    focused={focus?.kind === 'acceptance' && focus.id === artifact.id}
+                  />
                 ))
               )}
               {reviews.length > 0 && (
@@ -689,7 +1110,7 @@ export function TaskDetail({
               )}
               {task.artifactId &&
                 !task.frozen &&
-                task.status !== 'completed' &&
+                !['completed', 'cancelled'].includes(task.status) &&
                 task.reviewerIds
                   .filter(
                     (id) =>
@@ -698,23 +1119,31 @@ export function TaskDetail({
                         (run) =>
                           run.profileId === id &&
                           run.flow === task.flow &&
-                          !['succeeded', 'failed', 'stopped'].includes(run.status),
+                          !['succeeded', 'failed', 'stopped'].includes(run.status) &&
+                          !(run.status === 'queued' && isCurrentReviewRun(run, task)),
                       ),
                   )
                   .map((id) => {
-                    const failedRun = currentFlowRuns.find(
+                    const queuedRun = currentFlowRuns.find(
+                      (run) => run.profileId === id && isCurrentReviewRun(run, task) && run.status === 'queued',
+                    );
+                    const endedRun = currentFlowRuns.find(
                       (run) =>
                         run.profileId === id &&
-                        run.role === 'review' &&
-                        (run.status === 'failed' || run.status === 'stopped'),
+                        isCurrentReviewRun(run, task) &&
+                        ['succeeded', 'failed', 'stopped'].includes(run.status),
                     );
+                    const queueBlock = queuedRun ? state.queueBlocks?.[queuedRun.id] : undefined;
                     return (
                       <SkipReviewBox
                         key={id}
                         task={task}
+                        artifactVersion={artifacts.find((artifact) => artifact.id === task.artifactId)?.version}
                         profileId={id}
                         name={state.profiles.find((profile) => profile.id === id)?.name || '复核者'}
-                        failedStatus={failedRun?.status as 'failed' | 'stopped' | undefined}
+                        queuedRun={queuedRun}
+                        queueBlock={queueBlock}
+                        endedStatus={endedRun?.status as 'succeeded' | 'failed' | 'stopped' | undefined}
                         busy={busy}
                         mutate={mutate}
                       />
@@ -762,6 +1191,12 @@ export function TaskDetail({
                       <dt>工作区</dt>
                       <dd className="break-all">{run.workspacePath || '尚未分配'}</dd>
                     </dl>
+                    {run.status === 'queued' && state.queueBlocks?.[run.id] && (
+                      <div className="callout warning">
+                        暂不能领取（{queueBlockLabels[state.queueBlocks[run.id].code] || state.queueBlocks[run.id].code}
+                        ）：{state.queueBlocks[run.id].message}
+                      </div>
+                    )}
                     {run.status === 'unverified' && (
                       <div className="callout warning">
                         此执行结果待核实，请在上方“需要你处理”区域填写核对说明并确认原执行状态。
@@ -844,6 +1279,10 @@ export function TaskDetail({
           <dl className="compact-meta vertical">
             <dt>所属项目</dt>
             <dd>{project?.name || '未知项目'}</dd>
+            <dt>任务编号</dt>
+            <dd>
+              <code title={task.id}>#{shortTaskId(task.id)}</code>
+            </dd>
             <dt>基准版本</dt>
             <dd>
               <code>{project?.baseCommit.slice(0, 12) || '未知'}</code>
@@ -875,52 +1314,219 @@ export function AcceptanceForm({
   task,
   busy,
   mutate,
+  onRefresh,
+  clearError,
   done,
 }: {
   state: AppState;
-  task: Task;
+  task: WebTask;
+  busy: boolean;
+  mutate: Mutate;
+  onRefresh: () => Promise<AppState>;
+  clearError: () => void;
+  done: () => void;
+}) {
+  const intent = useIdempotentIntent();
+  const [targetTask, setTargetTask] = useState(task);
+  const [submitting, setSubmitting] = useState(false);
+  const [refreshingLatest, setRefreshingLatest] = useState(false);
+  const [refreshError, setRefreshError] = useState('');
+  const [staleConflict, setStaleConflict] = useState(false);
+  const [comment, setComment] = useState('');
+  const [confirmed, setConfirmed] = useState(false);
+  const liveTask = state.tasks.find((item) => item.id === targetTask.id);
+  const liveChanged = Boolean(
+    liveTask && (liveTask.version !== targetTask.version || liveTask.artifactId !== targetTask.artifactId),
+  );
+  const stale = staleConflict || liveChanged;
+  const notAwaiting = targetTask.status !== 'awaiting_acceptance';
+  const artifact = state.artifacts.find((artifact) => artifact.id === targetTask.artifactId);
+
+  async function viewLatestArtifact() {
+    setRefreshingLatest(true);
+    setRefreshError('');
+    try {
+      const latest = await onRefresh();
+      const nextTask = latest.tasks.find((item) => item.id === targetTask.id);
+      if (nextTask) setTargetTask(nextTask);
+      setStaleConflict(false);
+      setConfirmed(false);
+      intent.clear();
+      clearError();
+    } catch (caught) {
+      const message = caught instanceof Error ? caught.message : '连接本地服务失败';
+      setRefreshError(`刷新最新成果失败（${message}），请重试。`);
+    } finally {
+      setRefreshingLatest(false);
+    }
+  }
+
+  async function submit(event: FormEvent) {
+    event.preventDefault();
+    if (stale || notAwaiting || !intent.begin()) return;
+    setSubmitting(true);
+    try {
+      const path = `/api/tasks/${targetTask.id}/accept`;
+      const payload = { version: targetTask.version, artifactId: targetTask.artifactId, comment };
+      const result = await mutate(
+        path,
+        { ...payload, requestId: intent.requestIdForPayload(path, payload) },
+        '已验收指定成果版本',
+        {
+          label: '提交成果验收',
+          targetSummary: `${formatTaskTarget(state, targetTask)} 成果 v${artifact?.version ?? '?'}`,
+        },
+      );
+      if (result.ok) {
+        intent.clear();
+        done();
+      } else if (result.outcome === 'rejected') {
+        intent.clear();
+        if (result.code === 'STALE_VERSION' || result.code === 'STALE_ARTIFACT') {
+          setStaleConflict(true);
+          setConfirmed(false);
+        }
+      }
+    } finally {
+      setSubmitting(false);
+      intent.end();
+    }
+  }
+  return (
+    <form onSubmit={submit}>
+      <fieldset className="form-fieldset" disabled={busy || submitting}>
+        <p className="form-intro">
+          你正在验收 <strong>{targetTask.title}</strong>（<code>#{shortTaskId(targetTask.id)}</code>）的成果{' '}
+          <strong>v{artifact?.version ?? '?'}</strong>
+          。如成果在打开此页面后发生变化，服务会拒绝过期的验收。
+        </p>
+        {stale && (
+          <div className="callout warning" role="alert">
+            <div>
+              任务版本或固定成果已更新，当前弹窗中的成果（v{artifact?.version ?? '?'}，任务 v{targetTask.version}
+              ）已过期。原验收意见已保留，请先查看最新成果后再重新确认。
+            </div>
+            <div className="diff-guard-actions">
+              <button
+                type="button"
+                className="button small subtle"
+                disabled={busy || submitting || refreshingLatest}
+                onClick={() => void viewLatestArtifact()}
+              >
+                {refreshingLatest ? '正在刷新…' : '查看最新成果'}
+              </button>
+            </div>
+          </div>
+        )}
+        {refreshError && (
+          <div className="inline-error" role="alert">
+            {refreshError}
+          </div>
+        )}
+        {!stale && notAwaiting && (
+          <div className="callout warning" role="alert">
+            当前任务状态已变更为「{taskLabels[targetTask.status]}」，不再处于该成果待验收阶段。
+          </div>
+        )}
+        <div className="callout">
+          <strong>成果摘要</strong>
+          <p className="preserve-text">{artifact?.summary || '无摘要'}</p>
+          <small className="break-all">哈希：{artifact?.hash}</small>
+        </div>
+        <Field label="验收意见（可选）">
+          <textarea autoFocus rows={4} value={comment} onChange={(e) => setComment(e.target.value)} maxLength={16000} />
+        </Field>
+        <label className="check-row">
+          <input
+            type="checkbox"
+            required
+            disabled={stale || notAwaiting}
+            checked={confirmed}
+            onChange={(e) => setConfirmed(e.target.checked)}
+          />
+          我已检查对应成果、证据和复核意见，确认接受这一版
+        </label>
+        <div className="form-actions">
+          <button
+            type="submit"
+            className="button primary"
+            disabled={busy || submitting || refreshingLatest || stale || notAwaiting || !confirmed || !artifact}
+          >
+            确认通过验收
+          </button>
+        </div>
+      </fieldset>
+    </form>
+  );
+}
+
+export function ContinueArtifactForm({
+  state,
+  task,
+  busy,
+  mutate,
+  done,
+}: {
+  state: AppState;
+  task: WebTask;
   busy: boolean;
   mutate: Mutate;
   done: () => void;
 }) {
-  const [comment, setComment] = useState('');
+  const intent = useIdempotentIntent();
+  const [submitting, setSubmitting] = useState(false);
   const [confirmed, setConfirmed] = useState(false);
-  const artifact = state.artifacts.find((artifact) => artifact.id === task.artifactId);
+  const artifact = state.artifacts.find((item) => item.id === task.artifactId);
   async function submit(event: FormEvent) {
     event.preventDefault();
-    const payload = { version: task.version, artifactId: task.artifactId, comment };
-    if (
-      await mutate(
-        `/api/tasks/${task.id}/accept`,
-        { ...payload, requestId: requestIdFor(`accept:${task.id}`, payload) },
-        '已验收指定成果版本',
-      )
-    )
-      done();
+    if (!task.artifactId || !intent.begin()) return;
+    setSubmitting(true);
+    try {
+      const path = `/api/tasks/${encodeURIComponent(task.id)}/continue-artifact`;
+      const payload = { version: task.version, artifactId: task.artifactId };
+      const result = await mutate(
+        path,
+        { requestId: intent.requestIdForPayload(path, payload), ...payload },
+        '已核对当前成果并解除此次错误冻结，可继续处理缺失的复核意见',
+        {
+          label: '继续当前成果',
+          targetSummary: `${formatTaskTarget(state, task)} 成果 v${artifact?.version ?? '?'}`,
+        },
+      );
+      if (result.ok) {
+        intent.clear();
+        done();
+      } else if (result.outcome === 'rejected') {
+        intent.clear();
+      }
+    } finally {
+      setSubmitting(false);
+      intent.end();
+    }
   }
   return (
     <form onSubmit={submit}>
-      <p className="form-intro">
-        你正在验收 <strong>{task.title}</strong> 的成果 <strong>v{artifact?.version}</strong>
-        。如成果在打开此页面后发生变化，服务会拒绝过期的验收。
-      </p>
-      <div className="callout">
-        <strong>成果摘要</strong>
-        <p className="preserve-text">{artifact?.summary || '无摘要'}</p>
-        <small className="break-all">哈希：{artifact?.hash}</small>
-      </div>
-      <Field label="验收意见（可选）">
-        <textarea autoFocus rows={4} value={comment} onChange={(e) => setComment(e.target.value)} maxLength={16000} />
-      </Field>
-      <label className="check-row">
-        <input type="checkbox" required checked={confirmed} onChange={(e) => setConfirmed(e.target.checked)} />
-        我已检查对应成果、证据和复核意见，确认接受这一版
-      </label>
-      <div className="form-actions">
-        <button type="submit" className="button primary" disabled={busy || !confirmed || !artifact}>
-          确认通过验收
-        </button>
-      </div>
+      <fieldset className="form-fieldset" disabled={busy || submitting}>
+        <p className="form-intro">
+          正在核对任务 <strong>{task.title}</strong>（<code>#{shortTaskId(task.id)}</code> · 任务 v{task.version}
+          ）的当前成果 <strong>v{artifact?.version ?? '?'}</strong>
+          。服务端将重新验证当前流程、负责人代次、成果哈希与历史错误证据；核对通过后仅解除这一次错误冻结，保留其他复核者的已有执行，不影响主动停止造成的冻结。
+        </p>
+        <div className="callout">
+          <strong>成果摘要</strong>
+          <p className="preserve-text">{artifact?.summary || '无摘要'}</p>
+          <small className="break-all">哈希：{artifact?.hash || '未找到对应成果记录'}</small>
+        </div>
+        <label className="check-row">
+          <input type="checkbox" required checked={confirmed} onChange={(e) => setConfirmed(e.target.checked)} />
+          我已核对当前成果信息，确认解除此次错误冻结并继续处理
+        </label>
+        <div className="form-actions">
+          <button type="submit" className="button primary" disabled={busy || submitting || !confirmed || !artifact}>
+            确认核对并继续
+          </button>
+        </div>
+      </fieldset>
     </form>
   );
 }

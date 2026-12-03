@@ -53,6 +53,13 @@ export const kindLabels: Record<string, string> = {
   fact: '事实',
   experience: '经验',
 };
+export const queueBlockLabels: Record<string, string> = {
+  paused: '全局派单已暂停',
+  profile_disabled: '角色已停用',
+  provider_unavailable: '工具暂不可派单',
+  task_frozen: '任务已冻结',
+  cancel_requested: '任务已请求取消',
+};
 
 export function time(value: string): string {
   const parsed = new Date(value);
@@ -263,6 +270,7 @@ export function Modal({
   error: string;
 }) {
   const ref = useRef<HTMLDialogElement>(null);
+  const titleId = useId();
   useEffect(() => {
     const dialog = ref.current!;
     dialog.showModal();
@@ -272,6 +280,7 @@ export function Modal({
     <dialog
       ref={ref}
       className="modal"
+      aria-labelledby={titleId}
       onCancel={(event) => {
         event.preventDefault();
         close();
@@ -282,7 +291,7 @@ export function Modal({
     >
       <div className="modal-body">
         <div className="modal-title">
-          <h2>{title}</h2>
+          <h2 id={titleId}>{title}</h2>
           <button type="button" className="icon-button" onClick={close} aria-label="关闭弹窗">
             <Icon name="close" />
           </button>

@@ -82,16 +82,20 @@ function TaskList({
       </div>
       {tasks.map((task) => {
         const owner = state.profiles.find((profile) => profile.id === task.ownerId);
+        const projectName = state.projects.find((project) => project.id === task.projectId)?.name || '项目';
+        const ownerName = owner?.name || '未指定';
         return (
           <button key={task.id} className="task-row" onClick={openTask(task)}>
             <span className="task-row-title">
-              <strong>{task.title}</strong>
-              <small>{state.projects.find((project) => project.id === task.projectId)?.name || '项目'}</small>
+              <strong title={task.title}>{task.title}</strong>
+              <small title={projectName}>{projectName}</small>
             </span>
             <span className="task-row-status">
               <Status value={task.status} />
             </span>
-            <span className="task-row-owner">{owner?.name || '未指定'}</span>
+            <span className="task-row-owner" title={ownerName}>
+              {ownerName}
+            </span>
             <span className="task-row-reviewers">
               {task.reviewerIds.length ? `${task.reviewerIds.length} 位复核者` : '人工验收'}
             </span>
@@ -134,10 +138,22 @@ export function Board({
   const inbox = [
     ...state.approvals
       .filter((item) => item.status === 'pending')
-      .map((item) => ({ id: item.id, taskId: item.taskId, title: '原生审批', text: item.prompt, kind: 'approval' })),
+      .map((item) => ({
+        id: item.id,
+        taskId: item.taskId,
+        title: '原生审批',
+        text: item.prompt,
+        kind: 'approval' as const,
+      })),
     ...state.questions
       .filter((item) => item.status === 'pending')
-      .map((item) => ({ id: item.id, taskId: item.taskId, title: '等待回答', text: item.prompt, kind: 'question' })),
+      .map((item) => ({
+        id: item.id,
+        taskId: item.taskId,
+        title: '等待回答',
+        text: item.prompt,
+        kind: 'question' as const,
+      })),
     ...state.runs
       .filter((run) => run.status === 'unverified')
       .map((run) => ({
@@ -145,16 +161,16 @@ export function Board({
         taskId: run.taskId,
         title: '执行待核实',
         text: '原执行的结果不明确，后续派单已冻结。',
-        kind: 'unverified',
+        kind: 'unverified' as const,
       })),
     ...state.tasks
       .filter((task) => task.status === 'awaiting_acceptance')
       .map((task) => ({
-        id: task.id,
+        id: task.artifactId || task.id,
         taskId: task.id,
         title: '成果待验收',
         text: '成果已固定，等待你检查并验收。',
-        kind: 'acceptance',
+        kind: 'acceptance' as const,
       })),
   ];
   return (
@@ -173,7 +189,7 @@ export function Board({
               <button
                 key={`${item.kind}:${item.id}`}
                 className="inbox-item"
-                onClick={() => go({ view: 'task', taskId: item.taskId })}
+                onClick={() => go({ view: 'task', taskId: item.taskId, focus: { kind: item.kind, id: item.id } })}
               >
                 <span className={`inbox-mark ${item.kind}`} />
                 <div>
@@ -204,13 +220,18 @@ export function Board({
             </div>
             {view === 'list' && (
               <div className="filter-tabs" aria-label="任务状态筛选">
-                <button className={filter === 'all' ? 'selected' : ''} onClick={() => setFilter('all')}>
+                <button
+                  className={filter === 'all' ? 'selected' : ''}
+                  aria-pressed={filter === 'all'}
+                  onClick={() => setFilter('all')}
+                >
                   全部
                 </button>
                 {statuses.map((status) => (
                   <button
                     key={status}
                     className={filter === status ? 'selected' : ''}
+                    aria-pressed={filter === status}
                     onClick={() => setFilter(status)}
                   >
                     {taskLabels[status]}
