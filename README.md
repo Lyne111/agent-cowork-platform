@@ -2,9 +2,9 @@
 
 本机运行的多 AI 协作工作台，面向单人代码与文档任务。项目方案见 [docs/PROJECT_V0.1.md](docs/PROJECT_V0.1.md)。
 
-当前版本为 **v0.2.0**（Windows Electron 桌面客户端 + 本地多 AI 协作工作台核心与 CLI 诊断版）：提供 Windows 桌面安装包与绿色免安装版、本地任务管理、角色与规则版本、SQLite 持久化、可靠派单核心、独立 Git worktree 工作区与固定成果快照、待核实执行人工核对入口，以及三种工具的本机安装与只读协议诊断。
+当前版本为 **v0.2.1**（Windows Electron 桌面客户端 + 本地多 AI 协作工作台核心与 CLI 诊断版）：提供 Windows 桌面安装包与绿色免安装版、本地任务管理、角色与规则版本、SQLite 持久化、可靠派单核心、独立 Git worktree 工作区与固定成果快照、待核实执行人工核对入口，以及三种工具的本机安装与只读协议诊断。
 
-**诚实边界声明**：三家原生 CLI 的完整兼容验收（含真实写文件、目录隔离、只读复核、审批与子进程终止）尚未在全平台全部完成，**当前 v0.2.0 发行入口不启用原生 agent 自动派单**（`dispatchReady` 保持 `false`）。界面会如实显示能力状态，不将模拟夹具当成真实工具。完整状态见 [兼容性记录](docs/compatibility.md)、[测试记录](docs/testing.md) 与 [CHANGELOG.md](CHANGELOG.md)。
+**诚实边界声明**：三家原生 CLI 的完整兼容验收（含真实写文件、目录隔离、只读复核、审批与子进程终止）尚未在全平台全部完成，**当前 v0.2.1 发行入口不启用原生 agent 自动派单**（`dispatchReady` 保持 `false`）。界面会如实显示能力状态，不将模拟夹具当成真实工具。完整状态见 [兼容性记录](docs/compatibility.md)、[测试记录](docs/testing.md) 与 [CHANGELOG.md](CHANGELOG.md)。
 
 ## 在 Windows 上使用
 
@@ -13,13 +13,13 @@
 每次正式 Release 均提供 Windows x64 Electron 桌面客户端（内置工作台前端与本地服务，**无需额外安装 Node.js**；如需管理本地 Git 项目工作区，仍需本机安装 Git for Windows）：
 
 1. 前往仓库 GitHub Releases 页面，下载以下任一产物及校验文件 `SHA256SUMS.txt`：
-   - **安装版**：`Agent-Cowork-Platform-0.2.0-win-x64-Setup.exe` — 双击运行安装向导（支持自定义安装路径，自动创建桌面与开始菜单快捷方式）。
-   - **绿色免安装版**：`Agent-Cowork-Platform-0.2.0-win-x64-Portable.zip` — 解压至**本地磁盘目录**（不支持从 `\\server\share` UNC 网络路径直接运行）后双击 `Agent Cowork Platform.exe` 启动。
+   - **安装版**：`Agent-Cowork-Platform-0.2.1-win-x64-Setup.exe` — 双击运行安装向导（支持自定义安装路径，自动创建桌面与开始菜单快捷方式）。
+   - **绿色免安装版**：`Agent-Cowork-Platform-0.2.1-win-x64-Portable.zip` — 解压至**本地磁盘目录**（不支持从 `\\server\share` UNC 网络路径直接运行）后双击 `Agent Cowork Platform.exe` 启动。
 2. 在 PowerShell 中核对 SHA-256 哈希与 `SHA256SUMS.txt` 一致后再运行：
    ```powershell
    Get-Content .\SHA256SUMS.txt
-   Get-FileHash .\Agent-Cowork-Platform-0.2.0-win-x64-Setup.exe -Algorithm SHA256
-   Get-FileHash .\Agent-Cowork-Platform-0.2.0-win-x64-Portable.zip -Algorithm SHA256
+   Get-FileHash .\Agent-Cowork-Platform-0.2.1-win-x64-Setup.exe -Algorithm SHA256
+   Get-FileHash .\Agent-Cowork-Platform-0.2.1-win-x64-Portable.zip -Algorithm SHA256
    ```
 3. 桌面客户端默认将运行数据（SQLite、任务工作区、成果快照等）保存在 `%APPDATA%\Agent Cowork Platform\workbench-data`（可通过环境变量 `AGENT_COWORK_DATA_DIR` 覆盖）。在桌面窗口中添加项目时，可使用输入框旁的“选择文件夹”原生目录选择按钮。
 
@@ -57,7 +57,7 @@ powershell -ExecutionPolicy Bypass -File .\start.ps1
 ## 桌面客户端开发与本地构建
 
 - **开发联调**：运行 `npm.cmd run desktop:dev`，构建并启动桌面窗口与内嵌本地服务。
-- **构建桌面安装版、绿色版与校验文件**：运行 `npm.cmd run desktop:dist`，构建产物输出到 `release/`（含 `Agent-Cowork-Platform-0.2.0-win-x64-Setup.exe`、`Agent-Cowork-Platform-0.2.0-win-x64-Portable.zip`、`SHA256SUMS.txt` 与 `win-unpacked/`，均不纳入源码 ZIP）。也可单独运行 `npm.cmd run desktop:checksums` 重新生成 `release/SHA256SUMS.txt`。
+- **构建桌面安装版、绿色版与校验文件**：运行 `npm.cmd run desktop:dist`，构建产物输出到 `release/`（含 `Agent-Cowork-Platform-0.2.1-win-x64-Setup.exe`、`Agent-Cowork-Platform-0.2.1-win-x64-Portable.zip`、`SHA256SUMS.txt` 与 `win-unpacked/`，均不纳入源码 ZIP）。也可单独运行 `npm.cmd run desktop:checksums` 重新生成 `release/SHA256SUMS.txt`。
 - **创建桌面快捷方式**：构建完成后，可执行以下脚本在当前用户桌面生成快捷方式：
   ```powershell
   powershell -ExecutionPolicy Bypass -File .\scripts\create-desktop-shortcut.ps1
@@ -98,9 +98,9 @@ npm run desktop:dist
 - `npm test` 使用临时 SQLite 数据库、临时 Git 仓库与显式协议夹具，不调用付费模型。
 - `npm run test:browser` 自动探测本机 Chrome / Edge / Chromium（或通过 `CHROMIUM_PATH` 指定）执行真实浏览器端到端冒烟验证。
 - 在 Windows 上先运行 `npm run desktop:build`，再运行 `npm run test:desktop-session`，可验证 Electron 在首选端口和备用端口上的自动配对、刷新和重开。
-- `npm run package` 使用零外部依赖的 `scripts/package.mjs`（无需 Python），生成 `artifacts/agent-cowork-platform-v0.2.0.zip` 与 `.zip.sha256` 及 `DELIVERY-MANIFEST.json`（自动排除 `release`、`apps/desktop/dist`、`*.exe`、`*.asar`、`*.blockmap` 等桌面构建产物，同时保留前端产物 `apps/web/dist/index.html`）。Windows 可用以下方式校验压缩包哈希：
+- `npm run package` 使用零外部依赖的 `scripts/package.mjs`（无需 Python），生成 `artifacts/agent-cowork-platform-v0.2.1.zip` 与 `.zip.sha256` 及 `DELIVERY-MANIFEST.json`（自动排除 `release`、`apps/desktop/dist`、`*.exe`、`*.asar`、`*.blockmap` 等桌面构建产物，同时保留前端产物 `apps/web/dist/index.html`）。Windows 可用以下方式校验压缩包哈希：
   ```powershell
-  (Get-FileHash .\artifacts\agent-cowork-platform-v0.2.0.zip -Algorithm SHA256).Hash
+  (Get-FileHash .\artifacts\agent-cowork-platform-v0.2.1.zip -Algorithm SHA256).Hash
   ```
 
 源码按 `apps/web`、`apps/server`、`packages/core`、`packages/protocol`、`packages/adapters` 和 `packages/workspace` 划分。故障恢复与状态限制由服务端验证，网页不直接控制原生工具。
