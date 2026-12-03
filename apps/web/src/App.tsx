@@ -336,10 +336,16 @@ export function App() {
   const [busy, setBusy] = useState(false);
   const [online, setOnline] = useState(false);
   const [loading, setLoading] = useState(true);
-  const fetchSeqRef = useRef(0);
-  const appliedFetchSeqRef = useRef(0);
-  const minApplySeqRef = useRef(0);
+  const appliedEventSeqRef = useRef<number | null>(null);
+  const nextReadIdRef = useRef(0);
+  const minReadIdRef = useRef(0);
   const latestStateRef = useRef<AppState | null>(null);
+  const activeRefreshRef = useRef<Promise<AppState> | null>(null);
+  const pendingRefreshRef = useRef<{
+    promise: Promise<AppState>;
+    resolve: (state: AppState) => void;
+    reject: (reason: unknown) => void;
+  } | null>(null);
   const disposedRef = useRef(false);
   const retryTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const retryDelayRef = useRef(500);
@@ -352,30 +358,34 @@ export function App() {
     }
   }, []);
 
-  const refresh = useCallback(async () => {
-    const seq = ++fetchSeqRef.current;
+  const runSingleFetch = useCallback(async () => {
+    const readId = ++nextReadIdRef.current;
     try {
       const latest = await request<AppState>('/api/state');
       if (disposedRef.current) return latest;
-      // 丢弃比已应用快照或最近一次写入更早发出的响应，防止页面状态倒退
-      if (seq < appliedFetchSeqRef.current || seq < minApplySeqRef.current) {
-        return latestStateRef.current ?? latest;
-      }
-      appliedFetchSeqRef.current = seq;
-      latestStateRef.current = latest;
       clearRetryTimer();
       retryDelayRef.current = 500;
+      const nextSeq = snapshotEventSeq(latest);
+      // 写操作完成后忽略此前已发出的旧读请求；同时绝不应用 lastEventSeq 低于当前展示快照的结果
+      if (
+        readId < minReadIdRef.current ||
+        (appliedEventSeqRef.current !== null && nextSeq < appliedEventSeqRef.current)
+      ) {
+        return latestStateRef.current ?? latest;
+      }
+      appliedEventSeqRef.current = nextSeq;
+      latestStateRef.current = latest;
       setState(latest);
       setRefreshError('');
       return latest;
     } catch (caught) {
-      if (seq < appliedFetchSeqRef.current && latestStateRef.current) {
+      if (readId < minReadIdRef.current && latestStateRef.current) {
         return latestStateRef.current;
       }
       if (
         !disposedRef.current &&
         latestStateRef.current &&
-        seq === fetchSeqRef.current &&
+        !pendingRefreshRef.current &&
         retryTimerRef.current === undefined
       ) {
         const delay = retryDelayRef.current;
@@ -394,6 +404,40 @@ export function App() {
       throw caught;
     }
   }, [clearRetryTimer]);
+
+  /** 串行化 /api/state 拉取并将并发触发合并为至多 1 个待执行队列，避免乱序覆盖。 */
+  const refresh = useCallback((): Promise<AppState> => {
+    if (!activeRefreshRef.current) {
+      const run = (async () => {
+        try {
+          return await runSingleFetch();
+        } finally {
+          activeRefreshRef.current = null;
+          const pending = pendingRefreshRef.current;
+          if (pending) {
+            pendingRefreshRef.current = null;
+            if (disposedRef.current) {
+              pending.reject(new Error('页面已关闭'));
+            } else {
+              void refresh().then(pending.resolve, pending.reject);
+            }
+          }
+        }
+      })();
+      activeRefreshRef.current = run;
+      return run;
+    }
+    if (!pendingRefreshRef.current) {
+      let resolve!: (state: AppState) => void;
+      let reject!: (reason: unknown) => void;
+      const promise = new Promise<AppState>((res, rej) => {
+        resolve = res;
+        reject = rej;
+      });
+      pendingRefreshRef.current = { promise, resolve, reject };
+    }
+    return pendingRefreshRef.current.promise;
+  }, [runSingleFetch]);
 
   useEffect(() => {
     disposedRef.current = false;
@@ -485,8 +529,8 @@ export function App() {
       };
     }
 
-    // 写请求已确认成功，阻止更早发出的旧快照覆盖本次变更，并单独处理状态刷新
-    minApplySeqRef.current = fetchSeqRef.current + 1;
+    // 写请求已确认成功，阻止此前已发出的旧读请求应用结果，并单独处理状态刷新
+    minReadIdRef.current = nextReadIdRef.current + 1;
     try {
       await refresh();
       setRefreshError('');
