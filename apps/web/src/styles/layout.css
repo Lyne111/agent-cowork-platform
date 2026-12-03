@@ -242,7 +242,9 @@ main {
 .dispatch-control {
   display: flex;
   align-items: center;
-  gap: 16px;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 6px 12px;
 }
 .dispatch-control > span {
   font-size: var(--fs-xs);

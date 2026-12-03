@@ -37,9 +37,6 @@
   main {
     padding: 29px 28px 40px;
   }
-  .dispatch-control > span {
-    display: none;
-  }
   .profile-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
@@ -254,6 +251,9 @@
     min-height: 34px;
     padding: 7px 12px;
     font-size: var(--fs-sm);
+  }
+  .dispatch-control {
+    gap: 4px 8px;
   }
   .dispatch-control .button {
     padding: 7px 9px;

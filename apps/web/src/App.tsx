@@ -662,7 +662,11 @@ export function App() {
                       void mutate(
                         '/api/control/pause',
                         { paused: !state.paused },
-                        state.paused ? '已恢复后续派单' : '后续派单已暂停，正在执行的任务会继续',
+                        state.paused
+                          ? dispatchAvailable
+                            ? '已恢复后续派单'
+                            : '已解除暂停，AI 派单仍未启用'
+                          : '后续派单已暂停，正在执行的任务会继续',
                       )
                     }
                   >

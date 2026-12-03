@@ -272,6 +272,12 @@ try {
   assert.equal(server.core.snapshot().paused, true);
   await page.getByRole('button', { name: '恢复派单', exact: true }).click();
   await page.getByRole('button', { name: '暂停派单', exact: true }).waitFor();
+  await page.locator('.toast').filter({ hasText: '已解除暂停，AI 派单仍未启用' }).waitFor();
+  assert.equal(
+    await page.getByText('已恢复后续派单', { exact: false }).count(),
+    0,
+    'Must not claim dispatch resumed when no provider is dispatch-ready.',
+  );
 
   // Global change notification without event id must refetch /api/state without advancing Last-Event-ID.
   let sentGlobalChange = false;
@@ -290,6 +296,12 @@ try {
   await page.unroute('**/api/events');
   await page.getByRole('button', { name: '恢复派单', exact: true }).click();
   await page.getByRole('button', { name: '暂停派单', exact: true }).waitFor();
+  await page.locator('.toast').filter({ hasText: '已解除暂停，AI 派单仍未启用' }).waitFor();
+  assert.equal(
+    await page.getByText('已恢复后续派单', { exact: false }).count(),
+    0,
+    'Must not claim dispatch resumed when no provider is dispatch-ready.',
+  );
 
   // Out-of-order /api/state responses must not revert newer state.
   let releaseStaleState!: () => void;
@@ -327,9 +339,21 @@ try {
   const screenshotDir = join(root, 'artifacts');
   await mkdir(screenshotDir, { recursive: true });
   await page.screenshot({ path: join(screenshotDir, 'browser-task-desktop.png'), fullPage: true });
+  await page.setViewportSize({ width: 1000, height: 800 });
+  assert(
+    await page.locator('.dispatch-control > span').isVisible(),
+    'Dispatch status must stay readable on narrow task detail pages.',
+  );
+  await page.locator('.dispatch-control > span').filter({ hasText: '派单入口未启用' }).waitFor();
+  assert(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1), '1000px task detail must not overflow.');
+  await page.setViewportSize({ width: 1440, height: 1000 });
   await page.getByRole('button', { name: /^任务看板/ }).click();
   await page.screenshot({ path: join(screenshotDir, 'browser-board-desktop.png'), fullPage: true });
   await page.setViewportSize({ width: 390, height: 844 });
+  assert(
+    await page.locator('.dispatch-control > span').isVisible(),
+    'Dispatch status must stay readable on 390px mobile viewport.',
+  );
   assert(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1), 'Mobile layout must not overflow the viewport.');
   await page.screenshot({ path: join(screenshotDir, 'browser-board-mobile.png'), fullPage: true });
   await page.setViewportSize({ width: 1440, height: 1000 });
