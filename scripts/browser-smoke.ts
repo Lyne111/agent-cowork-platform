@@ -776,42 +776,55 @@ try {
   await page.getByText('本次跳过将固定记录针对 成果 v2').waitFor();
   await page.getByLabel('跳过原因', { exact: true }).fill('第二版草稿在展开期间过期');
 
-  // 保持跳过表单展开状态，在真实后端推进到成果 v3，验证失效警告与重新填写清空原原因
-  server.core.requestStop(skipTask.id);
-  server.core.reworkTask({
-    requestId: 'skip-rework-3',
-    taskId: skipTask.id,
-    expectedVersion: server.core.getTask(skipTask.id).version,
-    goal: '生成第三版成果以验证真实跳过排队复核',
-  });
-  const skipImpl3 = server.core.enqueueTask({
-    requestId: 'skip-impl-3',
-    taskId: skipTask.id,
-    expectedVersion: server.core.getTask(skipTask.id).version,
-    workspacePath: skipWs1.path,
-  });
-  assert.equal(server.core.claimNext()?.id, skipImpl3.id);
-  await writeFile(join(skipWs1.path, 'skip-note.txt'), 'artifact v3\n');
-  server.core.confirmResult({ runId: skipImpl3.id, status: 'succeeded', evidence: 'skip impl v3 done' });
-  const skipSnap3 = await captureArtifact({
-    workspacePath: skipWs1.path,
-    baseCommit,
-    artifactRoot: join(server.dataDir, 'artifacts'),
-    artifactId: 'skip-art-3',
-    runId: skipImpl3.id,
-  });
-  const skipArt3 = server.core.addArtifact(
-    {
-      runId: skipImpl3.id,
+  // 保持跳过表单展开状态，暂停背景刷新以免中间 artifactId=null 的返工态卸载表单，直接观测从 v2 跳至 v3 的失效警告与重新填写
+  let releaseV3SetupHold!: () => void;
+  const v3SetupHold = new Promise<void>(resolve => { releaseV3SetupHold = resolve; });
+  const holdStateForV3Handler = async (route: Parameters<Parameters<typeof page.route>[1]>[0]) => {
+    await v3SetupHold;
+    await route.fallback();
+  };
+  await page.route('**/api/state', holdStateForV3Handler);
+  let skipArt3: ReturnType<typeof server.core.addArtifact>;
+  try {
+    server.core.requestStop(skipTask.id);
+    server.core.reworkTask({
+      requestId: 'skip-rework-3',
+      taskId: skipTask.id,
+      expectedVersion: server.core.getTask(skipTask.id).version,
+      goal: '生成第三版成果以验证真实跳过排队复核',
+    });
+    const skipImpl3 = server.core.enqueueTask({
+      requestId: 'skip-impl-3',
+      taskId: skipTask.id,
+      expectedVersion: server.core.getTask(skipTask.id).version,
+      workspacePath: skipWs1.path,
+    });
+    assert.equal(server.core.claimNext()?.id, skipImpl3.id);
+    await writeFile(join(skipWs1.path, 'skip-note.txt'), 'artifact v3\n');
+    server.core.confirmResult({ runId: skipImpl3.id, status: 'succeeded', evidence: 'skip impl v3 done' });
+    const skipSnap3 = await captureArtifact({
+      workspacePath: skipWs1.path,
       baseCommit,
-      path: skipSnap3.path,
-      hash: skipSnap3.artifactHash,
-      files: skipSnap3.manifest,
-      diff: await readFile(skipSnap3.diffPath, 'utf8'),
-      summary: '跳过测试成果 v3',
-    },
-    skipSnap3.snapshotPath,
-  );
+      artifactRoot: join(server.dataDir, 'artifacts'),
+      artifactId: 'skip-art-3',
+      runId: skipImpl3.id,
+    });
+    skipArt3 = server.core.addArtifact(
+      {
+        runId: skipImpl3.id,
+        baseCommit,
+        path: skipSnap3.path,
+        hash: skipSnap3.artifactHash,
+        files: skipSnap3.manifest,
+        diff: await readFile(skipSnap3.diffPath, 'utf8'),
+        summary: '跳过测试成果 v3',
+      },
+      skipSnap3.snapshotPath,
+    );
+  } finally {
+    releaseV3SetupHold();
+    await page.unroute('**/api/state', holdStateForV3Handler);
+  }
 
   await page.getByRole('button', { name: '刷新记录', exact: true }).click();
   await page.getByRole('alert').filter({ hasText: '成果已更新为 v3' }).waitFor();
