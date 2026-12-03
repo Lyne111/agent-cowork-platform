@@ -220,13 +220,18 @@ export function Board({
             </div>
             {view === 'list' && (
               <div className="filter-tabs" aria-label="任务状态筛选">
-                <button className={filter === 'all' ? 'selected' : ''} onClick={() => setFilter('all')}>
+                <button
+                  className={filter === 'all' ? 'selected' : ''}
+                  aria-pressed={filter === 'all'}
+                  onClick={() => setFilter('all')}
+                >
                   全部
                 </button>
                 {statuses.map((status) => (
                   <button
                     key={status}
                     className={filter === status ? 'selected' : ''}
+                    aria-pressed={filter === status}
                     onClick={() => setFilter(status)}
                   >
                     {taskLabels[status]}

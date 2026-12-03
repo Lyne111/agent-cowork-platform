@@ -842,6 +842,26 @@ try {
   await page.getByRole('button', { name: '刷新记录', exact: true }).click();
   await page.getByRole('status').filter({ hasText: '已获取最新记录' }).waitFor();
 
+  // Accessibility: nav buttons keep accessible names at 800px, filters expose aria-pressed, and modal has aria-labelledby.
+  await page.setViewportSize({ width: 800, height: 900 });
+  await page.getByRole('button', { name: /^任务看板/ }).waitFor();
+  await page.getByRole('button', { name: '项目与连接', exact: true }).waitFor();
+  await page.getByRole('button', { name: '列表', exact: true }).click();
+  const allFilterBtn = page.getByRole('button', { name: '全部', exact: true });
+  const pendingFilterBtn = page.getByRole('button', { name: /^待分配/ });
+  assert.equal(await allFilterBtn.getAttribute('aria-pressed'), 'true');
+  assert.equal(await pendingFilterBtn.getAttribute('aria-pressed'), 'false');
+  await pendingFilterBtn.click();
+  assert.equal(await allFilterBtn.getAttribute('aria-pressed'), 'false');
+  assert.equal(await pendingFilterBtn.getAttribute('aria-pressed'), 'true');
+  await allFilterBtn.click();
+  await page.getByRole('button', { name: '看板', exact: true }).click();
+  await page.getByRole('button', { name: '新建任务', exact: true }).click();
+  await page.getByRole('dialog', { name: '创建任务' }).waitFor({ state: 'visible' });
+  await page.getByRole('button', { name: '关闭弹窗', exact: true }).click();
+  await page.getByRole('dialog').waitFor({ state: 'hidden' });
+  await page.setViewportSize({ width: 1440, height: 1000 });
+
   assert.deepEqual(errors, [], 'Browser must not report uncaught runtime errors.');
   console.log('Browser smoke passed: pairing, reload, SSE reconnection, rule export, artifact preview/download, project and task workflows, desktop/mobile layout.');
 } catch (error) {

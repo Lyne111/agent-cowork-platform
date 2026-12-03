@@ -276,7 +276,12 @@ function ProjectPage({
         </div>
         <div className="filter-tabs" aria-label="规则层次筛选">
           {['all', 'global', 'project', 'role'].map((scope) => (
-            <button key={scope} className={ruleScope === scope ? 'selected' : ''} onClick={() => setRuleScope(scope)}>
+            <button
+              key={scope}
+              className={ruleScope === scope ? 'selected' : ''}
+              aria-pressed={ruleScope === scope}
+              onClick={() => setRuleScope(scope)}
+            >
               {scope === 'all' ? '全部' : scopeLabels[scope]}
             </button>
           ))}
@@ -578,13 +583,22 @@ export function App() {
         <nav aria-label="主要导航">
           <button
             className={page.view === 'board' || page.view === 'task' ? 'active' : ''}
+            aria-label={state?.tasks.length ? `任务看板 ${state.tasks.length}` : '任务看板'}
+            title="任务看板"
+            aria-current={page.view === 'board' || page.view === 'task' ? 'page' : undefined}
             onClick={() => go({ view: 'board' })}
           >
             <Icon name="board" />
             <span>任务看板</span>
             {!!state?.tasks.length && <small>{state.tasks.length}</small>}
           </button>
-          <button className={page.view === 'projects' ? 'active' : ''} onClick={() => go({ view: 'projects' })}>
+          <button
+            className={page.view === 'projects' ? 'active' : ''}
+            aria-label="项目与连接"
+            title="项目与连接"
+            aria-current={page.view === 'projects' ? 'page' : undefined}
+            onClick={() => go({ view: 'projects' })}
+          >
             <Icon name="folder" />
             <span>项目与连接</span>
           </button>
