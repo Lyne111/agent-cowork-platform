@@ -515,6 +515,56 @@ test('API protects session bootstrap, Host, Origin, CSRF and malformed tokens', 
   } finally { await f.cleanup(); }
 });
 
+test('comment, profile and rule request IDs replay original results across retries, edits and restart', async () => {
+  const f = await fixture();
+  try {
+    const project = (await f.post('/api/projects', { name: '幂等性', path: f.projectPath })).json();
+    const task = f.core.createTask({ requestId: 'task', projectId: project.id, title: 'task', goal: 'goal', criteria: 'done', ownerId: 'codex-implementer' });
+    const commentUrl = `/api/tasks/${task.id}/comment`;
+    const profile = { requestId: 'profile.create:01', name: '复核', role: 'reviewer', provider: 'codex' };
+    const rule = { requestId: 'rule.create-1', kind: 'rule', scope: 'global', content: '先复核', confirmed: true };
+    const attempts: { url: string; input: Record<string, unknown>; changed: Record<string, unknown>; original: unknown }[] = [];
+    async function write(url: string, input: Record<string, unknown>, changed: Record<string, unknown>) {
+      const [first, retry] = await Promise.all([f.post(url, input), f.post(url, input)]);
+      assert.equal(first.statusCode, 200);
+      assert.deepEqual(retry.json(), first.json());
+      attempts.push({ url, input, changed, original: first.json() });
+      return first.json();
+    }
+    const saved = await write('/api/profiles', profile, { name: '另一个' });
+    await write('/api/profiles', { ...profile, id: saved.id, requestId: 'profile.edit', expectedVersion: 1, enabled: false }, { enabled: true });
+    const revision = await write('/api/rules', rule, { content: '其他' });
+    await write('/api/rules', { ...rule, id: revision.id, requestId: 'rule.edit', expectedVersion: 1, content: '再复核' }, { content: '修改' });
+    await write(commentUrl, { requestId: 'comment.01', text: '讨论一次' }, { text: '其他' });
+    const collision = await f.post(commentUrl, { requestId: profile.requestId, text: '跨操作' });
+    assert.equal(collision.statusCode, 409);
+    assert.equal(collision.json().code, 'REQUEST_CONFLICT');
+    for (const id of [null, '', 'bad id', ' padded ', 'x'.repeat(121)]) {
+      const response = await f.post(commentUrl, { requestId: id, text: '无效编号' });
+      assert.equal(response.statusCode, 400);
+      assert.equal(response.json().code, 'INVALID_INPUT');
+    }
+    for (let i = 0; i < 2; i++) assert.equal((await f.post(commentUrl, { text: '独立讨论' })).statusCode, 200);
+    await f.app.close();
+    const reopened = await buildServer({ dataDir: f.dataDir, probe: async () => [] });
+    try {
+      const headers = await pairHeaders(reopened);
+      for (const { url, input, changed, original } of attempts) {
+        const post = (payload: Record<string, unknown>) => reopened.app.inject({ method: 'POST', url, headers, payload });
+        assert.deepEqual((await post(input)).json(), original);
+        const conflict = await post({ ...input, ...changed });
+        assert.equal(conflict.statusCode, 409);
+        assert.equal(conflict.json().code, 'REQUEST_CONFLICT');
+      }
+      const state = reopened.core.snapshot();
+      assert.equal(state.profiles.filter(p => p.id === saved.id)[0].version, 2);
+      assert.equal(state.profiles.length, 4);
+      assert.deepEqual(state.rules.map(r => r.version), [1, 2]);
+      assert.deepEqual(state.events.filter(e => e.type === 'task.comment').map(e => e.text), ['讨论一次', '独立讨论', '独立讨论']);
+    } finally { await reopened.app.close(); }
+  } finally { await f.cleanup(); }
+});
+
 test('real provider start fails closed without creating an execution; duplicate task and stale rules are rejected', async () => {
   const f = await fixture();
   try {

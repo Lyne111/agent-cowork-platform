@@ -50,6 +50,7 @@ export class Core {
   getProject(projectId: string): Project { return this.required<Project>('projects',projectId); }
   getProfile(profileId: string): RoleProfile { return this.required<RoleProfile>('profiles',profileId); }
   getArtifact(artifactId: string): Artifact { return this.required<Artifact>('artifacts',artifactId); }
+  hasCommand(requestId: string): boolean { return !!this.store.get('commands', requestId); }
   eventsAfter(seq: number): Event[] { assert(Number.isSafeInteger(seq)&&seq>=0,'INVALID_INPUT','Invalid event sequence.',400); return this.store.eventsAfter(seq); }
   globalRevision(): number { return this.store.setting('globalRevision', 0); }
   private markGlobalChange(): void { this.store.setSetting('globalRevision', this.globalRevision() + 1); }
@@ -64,8 +65,8 @@ export class Core {
       return this.store.put('projects',{id:id(),name:text(input.name,'Project name',200),path,baseCommit:input.baseCommit,createdAt:now()});
     });
   }
-  saveProfile(input: { id?: string; name: string; role: RoleProfile['role']; provider: Provider; model?: string | null; instructions?: string; enabled?: boolean; expectedVersion?: number }): RoleProfile {
-    return this.store.transaction(() => {
+  saveProfile(input: { requestId?: string; id?: string; name: string; role: RoleProfile['role']; provider: Provider; model?: string | null; instructions?: string; enabled?: boolean; expectedVersion?: number }): RoleProfile {
+    return this.optionalCommand('save_profile', input, () => {
       assert(providers.includes(input.provider),'INVALID_PROVIDER','Unknown provider.',400);
       assert(['implementer','reviewer','acceptance'].includes(input.role),'INVALID_ROLE','Unknown role.',400);
       const previous = input.id ? this.required<RoleProfile>('profiles',input.id) : undefined;
@@ -76,8 +77,8 @@ export class Core {
       return this.store.put('profiles',profile);
     });
   }
-  saveRule(input: { id?: string; scope: RuleRevision['scope']; projectId?: string | null; profileId?: string | null; kind: RuleRevision['kind']; content: string; source?: string; confirmed: boolean; expectedVersion?: number }): RuleRevision {
-    return this.store.transaction(() => {
+  saveRule(input: { requestId?: string; id?: string; scope: RuleRevision['scope']; projectId?: string | null; profileId?: string | null; kind: RuleRevision['kind']; content: string; source?: string; confirmed: boolean; expectedVersion?: number }): RuleRevision {
+    return this.optionalCommand('save_rule', input, () => {
       assert(input.confirmed===true,'CONFIRMATION_REQUIRED','Only user-confirmed rules can become active.',400);
       assert(['global','project','role'].includes(input.scope),'INVALID_SCOPE','Unknown rule scope.',400);
       assert(['rule','preference','fact','experience'].includes(input.kind),'INVALID_KIND','Unknown rule kind.',400);
@@ -364,7 +365,11 @@ export class Core {
       return updated;
     });
   }
-  comment(taskId:string,content:string,actor='user'):Event { this.user(actor);return this.store.transaction(()=>this.log(this.getTask(taskId),'task.comment','user',text(content,'Comment'))); }
+  comment(taskId: string, content: string, actor = 'user', requestId?: string): Event {
+    this.user(actor);
+    return this.optionalCommand('comment', { taskId, content, requestId },
+      () => this.log(this.getTask(taskId), 'task.comment', 'user', text(content, 'Comment')));
+  }
   addApproval(input:{runId:string;nativeId:string;kind:string;prompt:string;options:string[]}):Approval {
     return this.store.transaction(()=>{
       const run=this.getRun(input.runId);this.requestable(run);
@@ -415,6 +420,12 @@ export class Core {
     if (!previous) return undefined;
     assert(previous.kind === kind && previous.payloadHash === hash({ kind, input }), 'REQUEST_CONFLICT', 'Request id was reused with different content.');
     return previous.result as T;
+  }
+  private optionalCommand<T extends { id: string }>(kind: string, input: { requestId?: string } & Record<string, unknown>, action: () => T): T {
+    if (input.requestId === undefined) return this.store.transaction(action);
+    assert(typeof input.requestId === 'string' && input.requestId.length > 0 && input.requestId.length <= 120
+      && !/[^a-zA-Z0-9._:-]/.test(input.requestId), 'INVALID_INPUT', 'Invalid request id.', 400);
+    return this.command(kind, { ...input, requestId: input.requestId }, action);
   }
   private command<T extends {id:string}>(kind:string,input:{requestId:string}&Record<string,unknown>,action:()=>T):T {
     return this.store.transaction(()=>{

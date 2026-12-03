@@ -12,7 +12,7 @@ import { inspectProject, readArtifactFile, verifyArtifact, WorkspaceError } from
 import { installSecurity } from './security.js';
 import { acquireInstanceLock } from './instance-lock.js';
 import { Scheduler, type RuntimeAdapter } from './scheduler.js';
-import { HttpError, bool, choice, ids, integer, object, optionalText, requestId, text } from './validation.js';
+import { HttpError, bool, choice, ids, integer, object, optionalRequestId, optionalText, requestId, text } from './validation.js';
 
 export interface ServerOptions {
   dataDir: string;
@@ -65,8 +65,11 @@ export async function buildServer(options: ServerOptions) {
     return core.addProject({ name: text(body.name, '项目名称', 120), path: info.path, baseCommit: info.baseCommit });
   });
   app.post('/api/profiles', async request => {
-    const body = object(request.body, ['id', 'name', 'role', 'provider', 'model', 'instructions', 'enabled', 'expectedVersion']);
+    const body = object(request.body, ['id', 'name', 'role', 'provider', 'model', 'instructions', 'enabled', 'expectedVersion', 'requestId']);
+    const key = optionalRequestId(body.requestId);
+    const replay = key !== undefined && core.hasCommand(key);
     const profile = core.saveProfile({
+      requestId: key,
       id: optionalText(body.id, '员工编号', 120), name: text(body.name, '员工名称', 120),
       role: choice(body.role, '职责', ['implementer', 'reviewer', 'acceptance'] as const),
       provider: choice(body.provider, '工具', ['codex', 'antigravity', 'deepseek-harness'] as const),
@@ -75,22 +78,24 @@ export async function buildServer(options: ServerOptions) {
       enabled: body.enabled === undefined ? undefined : bool(body.enabled, '启用状态'),
       expectedVersion: body.expectedVersion === undefined ? undefined : integer(body.expectedVersion, '档案版本', 1),
     });
-    if (profile.enabled) {
+    if (profile.enabled && !replay) {
       await scheduler.restoreReviews({ profileId: profile.id });
       scheduler.kick();
     }
     return profile;
   });
   app.post('/api/rules', async request => {
-    const body = object(request.body, ['id', 'scope', 'projectId', 'profileId', 'kind', 'content', 'source', 'confirmed', 'expectedVersion']);
-    if (body.confirmed !== true) throw new HttpError('CONFIRMATION_REQUIRED', '长期规则需要用户明确确认后保存。');
+    const body = object(request.body, ['id', 'scope', 'projectId', 'profileId', 'kind', 'content', 'source', 'confirmed', 'expectedVersion', 'requestId']);
+    const key = optionalRequestId(body.requestId);
+    if (body.confirmed !== true && !(key && core.hasCommand(key))) throw new HttpError('CONFIRMATION_REQUIRED', '长期规则需要用户明确确认后保存。');
     return core.saveRule({
+      requestId: key,
       id: optionalText(body.id, '规则编号', 120),
       scope: choice(body.scope, '规则范围', ['global', 'project', 'role'] as const),
       projectId: body.projectId == null ? undefined : text(body.projectId, '项目编号', 120),
       profileId: body.profileId == null ? undefined : text(body.profileId, '员工编号', 120),
       kind: choice(body.kind, '规则类型', ['rule', 'preference', 'fact', 'experience'] as const),
-      content: text(body.content, '规则内容'), source: optionalText(body.source, '来源', 2000), confirmed: true,
+      content: text(body.content, '规则内容'), source: optionalText(body.source, '来源', 2000), confirmed: body.confirmed === true,
       expectedVersion: body.expectedVersion === undefined ? undefined : integer(body.expectedVersion, '规则版本', 1),
     });
   });
@@ -149,8 +154,8 @@ export async function buildServer(options: ServerOptions) {
     return core.acceptTask({ requestId: requestId(body.requestId), taskId: request.params.id, expectedVersion: integer(body.version, '任务版本', 1), artifactId: text(body.artifactId, '成果版本', 120), comment: body.comment === '' ? '' : optionalText(body.comment, '验收意见') }, 'user');
   });
   app.post<{ Params: { id: string } }>('/api/tasks/:id/comment', async request => {
-    const body = object(request.body, ['text']);
-    return core.comment(request.params.id, text(body.text, '讨论内容'), 'user');
+    const body = object(request.body, ['text', 'requestId']);
+    return core.comment(request.params.id, text(body.text, '讨论内容'), 'user', optionalRequestId(body.requestId));
   });
   app.post<{ Params: { id: string } }>('/api/tasks/:id/continue-artifact', async request => {
     const body = object(request.body, ['requestId', 'version', 'artifactId']);
