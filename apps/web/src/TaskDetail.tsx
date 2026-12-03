@@ -197,11 +197,12 @@ function ReconcileRunBox({
   );
 }
 
-type PinnedSkipTarget = {
+type SkipDraft = {
   version: number;
   artifactId: string;
   artifactVersion?: number;
   profileId: string;
+  reason: string;
 };
 
 function SkipReviewBox({
@@ -227,58 +228,58 @@ function SkipReviewBox({
 }) {
   const intent = useIdempotentIntent();
   const [submitting, setSubmitting] = useState(false);
-  const [reason, setReason] = useState('');
-  const [pinned, setPinned] = useState<PinnedSkipTarget | null>(null);
+  /** 将跳过原因与展开时锁定的任务版本/成果/复核者绑定；收起即整份丢弃，避免旧草稿串用到新成果。 */
+  const [draft, setDraft] = useState<SkipDraft | null>(null);
 
-  const expanded = pinned !== null;
-  const artifactChanged = pinned !== null && pinned.artifactId !== task.artifactId;
-  const versionChanged = pinned !== null && pinned.version !== task.version;
-  const reviewerChanged = pinned !== null && pinned.profileId !== profileId;
+  const expanded = draft !== null;
+  const artifactChanged = draft !== null && draft.artifactId !== task.artifactId;
+  const versionChanged = draft !== null && draft.version !== task.version;
+  const reviewerChanged = draft !== null && draft.profileId !== profileId;
   const stale = artifactChanged || versionChanged || reviewerChanged;
 
   function toggleExpand() {
-    if (pinned) {
-      setPinned(null);
+    if (draft) {
+      setDraft(null);
     } else if (task.artifactId) {
-      setPinned({
+      setDraft({
         version: task.version,
         artifactId: task.artifactId,
         artifactVersion,
         profileId,
+        reason: '',
       });
     }
   }
 
   function reconfirmTarget() {
     if (!task.artifactId) return;
-    if (artifactChanged) setReason('');
-    setPinned({
+    setDraft({
       version: task.version,
       artifactId: task.artifactId,
       artifactVersion,
       profileId,
+      reason: '',
     });
   }
 
   async function submit(event: FormEvent) {
     event.preventDefault();
-    if (!pinned || stale || !intent.begin()) return;
+    if (!draft || stale || !intent.begin()) return;
     setSubmitting(true);
     try {
-      const submittedReason = reason;
+      const submittedReason = draft.reason;
       const result = await mutate(
         `/api/tasks/${task.id}/skip-review`,
         {
-          version: pinned.version,
-          profileId: pinned.profileId,
-          artifactId: pinned.artifactId,
+          version: draft.version,
+          profileId: draft.profileId,
+          artifactId: draft.artifactId,
           reason: submittedReason,
         },
         '已记录跳过复核的决定，仍需用户验收成果',
       );
       if (result.ok) {
-        setReason((current) => (current === submittedReason ? '' : current));
-        setPinned(null);
+        setDraft(null);
       }
     } finally {
       setSubmitting(false);
@@ -314,10 +315,10 @@ function SkipReviewBox({
           暂不能领取（{queueBlockLabels[queueBlock.code] || queueBlock.code}）：{queueBlock.message}
         </div>
       )}
-      {expanded && pinned && (
+      {expanded && draft && (
         <form onSubmit={submit}>
           <p className="form-intro">
-            本次跳过将固定记录针对 <strong>成果 v{pinned.artifactVersion ?? '?'}</strong>（任务 v{pinned.version}
+            本次跳过将固定记录针对 <strong>成果 v{draft.artifactVersion ?? '?'}</strong>（任务 v{draft.version}
             ）的决定
             {queuedRun ? '。该复核仍在排队中、尚未发送给工具；确认跳过将同时结束该排队执行，' : '，'}
             不会标记为复核通过，也不会自动验收成果。
@@ -326,12 +327,14 @@ function SkipReviewBox({
             <div className="callout warning" role="alert">
               <div>
                 {artifactChanged
-                  ? `成果已更新为 v${artifactVersion ?? '?'}（任务 v${task.version}），此前针对成果 v${pinned.artifactVersion ?? '?'} 的跳过决定已失效，请重新确认并填写原因。`
-                  : `任务版本已从 v${pinned.version} 变更为 v${task.version}（成果 v${artifactVersion ?? '?'}），原跳过决定已失效，请重新确认后再提交。`}
+                  ? `成果已更新为 v${artifactVersion ?? '?'}（任务 v${task.version}），此前针对成果 v${draft.artifactVersion ?? '?'} 的跳过决定已失效，请重新确认并填写原因。`
+                  : reviewerChanged
+                    ? '目标复核者已变更，原跳过决定已失效，请重新确认并填写原因。'
+                    : `任务版本已从 v${draft.version} 变更为 v${task.version}（成果 v${artifactVersion ?? '?'}），原跳过决定已失效，请重新确认并填写原因。`}
               </div>
               <div className="diff-guard-actions">
                 <button type="button" className="button small subtle" onClick={reconfirmTarget}>
-                  {artifactChanged ? `按最新成果 v${artifactVersion ?? '?'} 重新填写` : '按最新任务状态重新确认'}
+                  {artifactChanged ? `按最新成果 v${artifactVersion ?? '?'} 重新填写` : '按最新任务状态重新填写'}
                 </button>
               </div>
             </div>
@@ -341,8 +344,8 @@ function SkipReviewBox({
               rows={2}
               required
               disabled={busy || submitting || stale}
-              value={reason}
-              onChange={(e) => setReason(e.target.value)}
+              value={draft.reason}
+              onChange={(e) => setDraft((current) => (current ? { ...current, reason: e.target.value } : null))}
               maxLength={2000}
               placeholder="说明为何在缺少该复核意见的情况下继续进入验收，或建议改用「确认返工」。"
             />
@@ -350,7 +353,7 @@ function SkipReviewBox({
           <button
             type="submit"
             className="button small subtle"
-            disabled={busy || submitting || stale || !reason.trim()}
+            disabled={busy || submitting || stale || !draft.reason.trim()}
           >
             确认跳过这位复核者
           </button>
