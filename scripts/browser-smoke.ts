@@ -805,6 +805,43 @@ try {
   assert.equal(latestRoleRule?.projectId, null);
   assert.equal(latestRoleRule?.profileId, 'harness-reviewer');
 
+  // Long unspaced owner/project names in list view must truncate cleanly without overlapping adjacent columns.
+  const longOwnerName = 'LongOwnerNameWithoutSpaces_'.repeat(4);
+  const listOverlapStateHandler = async (route: Parameters<Parameters<typeof page.route>[1]>[0]) => {
+    const response = await route.fetch();
+    const body = await response.json();
+    const ownerProfile = body.profiles.find((p: { id: string }) => p.id === 'codex-implementer');
+    if (ownerProfile) ownerProfile.name = longOwnerName;
+    await route.fulfill({ response, json: body });
+  };
+  await page.route('**/api/state', listOverlapStateHandler);
+  await page.getByRole('button', { name: '刷新记录', exact: true }).click();
+  await page.getByRole('button', { name: /^任务看板/ }).click();
+  await page.getByRole('button', { name: '列表', exact: true }).click();
+  const firstRow = page.locator('.task-row').first();
+  await firstRow.waitFor();
+  const desktopOwnerBox = await firstRow.locator('.task-row-owner').boundingBox();
+  const desktopReviewersBox = await firstRow.locator('.task-row-reviewers').boundingBox();
+  assert(desktopOwnerBox && desktopReviewersBox);
+  assert(
+    desktopOwnerBox.x + desktopOwnerBox.width <= desktopReviewersBox.x + 1,
+    'Long owner name must not overlap reviewer column on desktop.',
+  );
+  await page.setViewportSize({ width: 390, height: 844 });
+  const mobileOwnerBox = await firstRow.locator('.task-row-owner').boundingBox();
+  const mobileTimeBox = await firstRow.locator('.task-row-time').boundingBox();
+  assert(mobileOwnerBox && mobileTimeBox);
+  assert(
+    mobileOwnerBox.x + mobileOwnerBox.width <= mobileTimeBox.x + 1,
+    'Long owner name must not overlap time column on mobile.',
+  );
+  assert(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1));
+  await page.setViewportSize({ width: 1440, height: 1000 });
+  await page.getByRole('button', { name: '看板', exact: true }).click();
+  await page.unroute('**/api/state', listOverlapStateHandler);
+  await page.getByRole('button', { name: '刷新记录', exact: true }).click();
+  await page.getByRole('status').filter({ hasText: '已获取最新记录' }).waitFor();
+
   assert.deepEqual(errors, [], 'Browser must not report uncaught runtime errors.');
   console.log('Browser smoke passed: pairing, reload, SSE reconnection, rule export, artifact preview/download, project and task workflows, desktop/mobile layout.');
 } catch (error) {

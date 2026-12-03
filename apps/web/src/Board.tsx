@@ -82,16 +82,20 @@ function TaskList({
       </div>
       {tasks.map((task) => {
         const owner = state.profiles.find((profile) => profile.id === task.ownerId);
+        const projectName = state.projects.find((project) => project.id === task.projectId)?.name || '项目';
+        const ownerName = owner?.name || '未指定';
         return (
           <button key={task.id} className="task-row" onClick={openTask(task)}>
             <span className="task-row-title">
-              <strong>{task.title}</strong>
-              <small>{state.projects.find((project) => project.id === task.projectId)?.name || '项目'}</small>
+              <strong title={task.title}>{task.title}</strong>
+              <small title={projectName}>{projectName}</small>
             </span>
             <span className="task-row-status">
               <Status value={task.status} />
             </span>
-            <span className="task-row-owner">{owner?.name || '未指定'}</span>
+            <span className="task-row-owner" title={ownerName}>
+              {ownerName}
+            </span>
             <span className="task-row-reviewers">
               {task.reviewerIds.length ? `${task.reviewerIds.length} 位复核者` : '人工验收'}
             </span>
