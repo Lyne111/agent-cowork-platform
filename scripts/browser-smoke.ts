@@ -679,6 +679,53 @@ try {
   await page.unroute('**/api/state', queuedStateHandler);
   await page.unroute(/\/api\/tasks\/[^/]+\/skip-review$/, queuedSkipHandler);
 
+  // Legacy error-frozen task with continuable=true offers verify-and-continue confirmation flow.
+  let continued = false;
+  let continuePayload: Record<string, unknown> | undefined;
+  let expectedContinueVersion = 0;
+  let expectedContinueArtifactId = '';
+  const continuableStateHandler = async (route: Parameters<Parameters<typeof page.route>[1]>[0]) => {
+    const response = await route.fetch();
+    const body = await response.json();
+    const targetTask = body.tasks.find((item: { id: string }) => item.id === task.id);
+    if (targetTask && !continued) {
+      targetTask.status = 'blocked';
+      targetTask.frozen = true;
+      targetTask.freezeReason = 'error';
+      targetTask.continuable = true;
+      expectedContinueVersion = targetTask.version;
+      expectedContinueArtifactId = targetTask.artifactId;
+    }
+    await route.fulfill({ response, json: body });
+  };
+  const continuePostHandler = async (route: Parameters<Parameters<typeof page.route>[1]>[0]) => {
+    continuePayload = route.request().postDataJSON() as Record<string, unknown>;
+    continued = true;
+    const latestTask = server.core.getTask(task.id);
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({ ...latestTask, version: latestTask.version + 1, frozen: false, freezeReason: null }),
+    });
+  };
+  await page.route('**/api/state', continuableStateHandler);
+  await page.route(/\/api\/tasks\/[^/]+\/continue-artifact$/, continuePostHandler);
+  await page.getByRole('button', { name: '刷新记录', exact: true }).click();
+  await page.getByRole('button', { name: '核对并继续当前成果', exact: true }).click();
+  await page.getByRole('dialog').waitFor({ state: 'visible' });
+  assert(await page.getByRole('button', { name: '确认核对并继续', exact: true }).isDisabled());
+  await page.getByLabel('我已核对当前成果信息，确认解除此次错误冻结并继续处理').check();
+  await page.getByRole('button', { name: '确认核对并继续', exact: true }).click();
+  await page.getByRole('dialog').waitFor({ state: 'hidden' });
+  assert.equal(typeof continuePayload?.requestId, 'string');
+  assert.match(continuePayload?.requestId as string, /^[a-zA-Z0-9._:-]{1,120}$/);
+  assert.equal(continuePayload?.version, expectedContinueVersion);
+  assert.equal(continuePayload?.artifactId, expectedContinueArtifactId);
+  await page.unroute('**/api/state', continuableStateHandler);
+  await page.unroute(/\/api\/tasks\/[^/]+\/continue-artifact$/, continuePostHandler);
+  await page.getByRole('button', { name: '刷新记录', exact: true }).click();
+  await page.getByRole('status').filter({ hasText: '已获取最新记录' }).waitFor();
+
   assert.deepEqual(errors, [], 'Browser must not report uncaught runtime errors.');
   console.log('Browser smoke passed: pairing, reload, SSE reconnection, rule export, artifact preview/download, project and task workflows, desktop/mobile layout.');
 } catch (error) {

@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import type { RuleRevision } from '../../../packages/protocol/src/index.js';
 import { ApiError, apiFetch, request, subscribeToChanges, type AppState, type Connection } from './api.js';
 import { ProjectForm, ProfileForm, RuleForm, TaskForm, ReworkForm, type Mutate, type MutateResult } from './forms.js';
-import { AcceptanceForm, TaskDetail } from './TaskDetail.js';
+import { AcceptanceForm, ContinueArtifactForm, TaskDetail } from './TaskDetail.js';
 import { Board } from './Board.js';
 import type { ModalState, Page } from './types.js';
 import {
@@ -433,7 +433,11 @@ export function App() {
     void connect();
     const updatePage = () => {
       setPage(currentPage());
-      setModal((current) => (current && (current.type === 'accept' || current.type === 'rework') ? null : current));
+      setModal((current) =>
+        current && (current.type === 'accept' || current.type === 'rework' || current.type === 'continue-artifact')
+          ? null
+          : current,
+      );
     };
     window.addEventListener('hashchange', updatePage);
     return () => {
@@ -551,7 +555,9 @@ export function App() {
               : '新增规则或导入草稿'
             : modal?.type === 'accept'
               ? '验收固定成果'
-              : '确认返工要求';
+              : modal?.type === 'continue-artifact'
+                ? '核对并继续当前成果'
+                : '确认返工要求';
   return (
     <div className="app-shell">
       <aside className="sidebar">
@@ -773,6 +779,7 @@ export function App() {
                 mutate={mutate}
                 openAccept={() => open({ type: 'accept', task })}
                 openRework={() => open({ type: 'rework', task })}
+                openContinueArtifact={() => open({ type: 'continue-artifact', task })}
                 toProjects={() => go({ view: 'projects' })}
               />
             ) : (
@@ -818,6 +825,14 @@ export function App() {
             <RuleForm state={state} busy={busy} mutate={mutate} done={() => setModal(null)} rule={modal.rule} />
           ) : modal.type === 'accept' ? (
             <AcceptanceForm state={state} task={modal.task} busy={busy} mutate={mutate} done={() => setModal(null)} />
+          ) : modal.type === 'continue-artifact' ? (
+            <ContinueArtifactForm
+              state={state}
+              task={modal.task}
+              busy={busy}
+              mutate={mutate}
+              done={() => setModal(null)}
+            />
           ) : (
             <ReworkForm state={state} task={modal.task} busy={busy} mutate={mutate} done={() => setModal(null)} />
           )}

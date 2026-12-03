@@ -11,4 +11,5 @@ export type ModalState =
   | { type: 'rule'; rule?: RuleRevision }
   | { type: 'accept'; task: WebTask }
   | { type: 'rework'; task: WebTask }
+  | { type: 'continue-artifact'; task: WebTask }
   | null;

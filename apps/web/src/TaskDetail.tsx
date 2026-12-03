@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import type { Artifact, Question, Run, Task } from '../../../packages/protocol/src/index.js';
-import { apiFetch, type AppState, type QueueBlock } from './api.js';
+import { apiFetch, type AppState, type QueueBlock, type WebTask } from './api.js';
 import { useIdempotentIntent, type Mutate } from './forms.js';
 import type { TaskFocusTarget } from './types.js';
 import {
@@ -543,15 +543,17 @@ export function TaskDetail({
   mutate,
   openAccept,
   openRework,
+  openContinueArtifact,
   toProjects,
 }: {
   state: AppState;
-  task: Task;
+  task: WebTask;
   focus?: TaskFocusTarget;
   busy: boolean;
   mutate: Mutate;
   openAccept: () => void;
   openRework: () => void;
+  openContinueArtifact: () => void;
   toProjects: () => void;
 }) {
   const [tab, setTab] = useState<'activity' | 'artifacts' | 'context'>('activity');
@@ -597,6 +599,8 @@ export function TaskDetail({
   const blocked = startBlockReason(state, task);
   const hasActive = runs.some((run) => !['succeeded', 'failed', 'stopped'].includes(run.status));
   const canStart = task.status === 'pending' && !hasActive;
+  const canContinueArtifact =
+    task.continuable === true && Boolean(task.artifactId) && !['completed', 'cancelled'].includes(task.status);
   const attentionCount = approvals.length + questions.length + unverifiedRuns.length;
 
   const focusKey = focus ? `${focus.kind}:${focus.id}` : '';
@@ -763,6 +767,12 @@ export function TaskDetail({
                 验收当前成果
               </button>
             )}
+            {canContinueArtifact && (
+              <button className="button primary" disabled={busy} onClick={openContinueArtifact}>
+                <Icon name="check" size={17} />
+                核对并继续当前成果
+              </button>
+            )}
             {!hasActive && ['pending', 'blocked', 'awaiting_acceptance'].includes(task.status) && (
               <button className="button subtle" disabled={busy} onClick={openRework}>
                 {task.status === 'pending' ? '调整任务' : '确认返工'}
@@ -800,6 +810,7 @@ export function TaskDetail({
                 (unverifiedRuns.length > 0
                   ? '存在待核实执行，后续派单已冻结。请先在下方“需要你处理”区域核对原执行状态；确认结束前，工作区占用将继续保留。'
                   : '后续派单已冻结。确认执行结束前，工作区占用将继续保留。')}
+              {canContinueArtifact && ' 若确认保留当前成果，可点击「核对并继续当前成果」核对并解除此次错误冻结。'}
             </div>
           )}
           {stoppingRuns.length > 0 && !unverifiedRuns.length && (
@@ -1297,6 +1308,70 @@ export function AcceptanceForm({
       <div className="form-actions">
         <button type="submit" className="button primary" disabled={busy || submitting || !confirmed || !artifact}>
           确认通过验收
+        </button>
+      </div>
+    </form>
+  );
+}
+
+export function ContinueArtifactForm({
+  state,
+  task,
+  busy,
+  mutate,
+  done,
+}: {
+  state: AppState;
+  task: WebTask;
+  busy: boolean;
+  mutate: Mutate;
+  done: () => void;
+}) {
+  const intent = useIdempotentIntent();
+  const [submitting, setSubmitting] = useState(false);
+  const [confirmed, setConfirmed] = useState(false);
+  const artifact = state.artifacts.find((item) => item.id === task.artifactId);
+  async function submit(event: FormEvent) {
+    event.preventDefault();
+    if (!task.artifactId || !intent.begin()) return;
+    setSubmitting(true);
+    try {
+      const payload = { version: task.version, artifactId: task.artifactId };
+      const result = await mutate(
+        `/api/tasks/${encodeURIComponent(task.id)}/continue-artifact`,
+        { requestId: intent.requestIdForPayload(payload), ...payload },
+        '已核对当前成果并解除此次错误冻结，可继续处理缺失的复核意见',
+      );
+      if (result.ok) {
+        intent.clear();
+        done();
+      } else if (result.outcome === 'rejected') {
+        intent.clear();
+      }
+    } finally {
+      setSubmitting(false);
+      intent.end();
+    }
+  }
+  return (
+    <form onSubmit={submit}>
+      <p className="form-intro">
+        正在核对任务 <strong>{task.title}</strong>（任务 v{task.version}）的当前成果{' '}
+        <strong>v{artifact?.version ?? '?'}</strong>
+        。服务端将重新验证当前流程、负责人代次、成果哈希与历史错误证据；核对通过后仅解除这一次错误冻结，保留其他复核者的已有执行，不影响主动停止造成的冻结。
+      </p>
+      <div className="callout">
+        <strong>成果摘要</strong>
+        <p className="preserve-text">{artifact?.summary || '无摘要'}</p>
+        <small className="break-all">哈希：{artifact?.hash || '未找到对应成果记录'}</small>
+      </div>
+      <label className="check-row">
+        <input type="checkbox" required checked={confirmed} onChange={(e) => setConfirmed(e.target.checked)} />
+        我已核对当前成果信息，确认解除此次错误冻结并继续处理
+      </label>
+      <div className="form-actions">
+        <button type="submit" className="button primary" disabled={busy || submitting || !confirmed || !artifact}>
+          确认核对并继续
         </button>
       </div>
     </form>
