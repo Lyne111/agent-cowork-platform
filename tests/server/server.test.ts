@@ -495,6 +495,65 @@ test('retrying global stop after artifact capture preserves the review until res
   } finally { await scheduler.close(); await f.cleanup(); }
 });
 
+test('HTTP errors use the same code and message envelope with or without the built UI', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'acw-errors-'));
+  const webDir = join(root, 'web');
+  try {
+    for (const built of [false, true]) {
+      if (built) { await mkdir(webDir); await writeFile(join(webDir, 'index.html'), '<!doctype html><title>Fixture</title>'); }
+      let probed = false;
+      const server = await buildServer({ dataDir: join(root, 'data'), webDir, probe: async () => {
+        if (probed) throw new Error('Private diagnostic');
+        probed = true; return [];
+      } });
+      try {
+        const headers = await pairHeaders(server);
+        const check = (response: { statusCode: number; json(): Record<string, unknown> }, status: number, code: string) => {
+          assert.equal(response.statusCode, status);
+          const body = response.json();
+          assert.deepEqual(Object.keys(body).sort(), ['code', 'error']);
+          assert.equal(body.code, code);
+          assert.equal(typeof body.error, 'string');
+        };
+        check(await server.app.inject({ url: '/api/nonexistent', headers }), 404, 'NOT_FOUND');
+        check(await server.app.inject({ url: '/api/state', headers: { host } }), 401, 'UNAUTHENTICATED');
+        check(await server.app.inject({ url: '/api/events?after=invalid', headers }), 400, 'INVALID_CURSOR');
+        check(await server.app.inject({ url: '/api/artifacts/%zz/file', headers }), 400, 'FST_ERR_BAD_URL');
+        check(await server.app.inject({ method: 'POST', url: '/api/control/pause', headers: { ...headers, 'content-type': 'text/plain' }, payload: 'hi' }), 415, 'INVALID_CONTENT_TYPE');
+        const failed = await server.app.inject({ method: 'POST', url: '/api/connections/probe', headers, payload: {} });
+        check(failed, 500, 'INTERNAL_ERROR');
+        assert.doesNotMatch(failed.body, /Private diagnostic/);
+        if (!built) check(await server.app.inject({ url: '/', headers }), 503, 'WEB_NOT_BUILT');
+        else assert.equal((await server.app.inject({ url: '/client-route', headers })).statusCode, 200);
+      } finally { await server.app.close(); }
+    }
+  } finally { await removeFixture(root); }
+});
+
+test('requests received during server close get a structured 503', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'acw-closing-'));
+  const port = await freePort();
+  const server = await buildServer({ dataDir: root, port, probe: async () => [] });
+  let entered!: () => void;
+  let release!: () => void;
+  const draining = new Promise<void>(resolve => { entered = resolve; });
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  server.app.addHook('preClose', async () => { entered(); await gate; });
+  try {
+    await server.app.listen({ host: '127.0.0.1', port });
+    const headers = await pairHeaders(server, `127.0.0.1:${port}`);
+    const closing = server.app.close();
+    await draining;
+    try {
+      const response = await fetch(`http://127.0.0.1:${port}/api/state`, { headers: { authorization: headers.authorization } });
+      assert.equal(response.status, 503);
+      const body = await response.json();
+      assert.deepEqual(Object.keys(body).sort(), ['code', 'error']);
+      assert.equal(body.code, 'SERVER_CLOSING');
+    } finally { release(); await closing; }
+  } finally { release(); await server.app.close(); await removeFixture(root); }
+});
+
 test('API protects session bootstrap, Host, Origin, CSRF and malformed tokens', async () => {
   const f = await fixture();
   try {

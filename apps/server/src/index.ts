@@ -1,4 +1,4 @@
-import Fastify from 'fastify';
+import Fastify, { type FastifyReply } from 'fastify';
 import fastifyStatic from '@fastify/static';
 import { createHash } from 'node:crypto';
 import { mkdir, realpath } from 'node:fs/promises';
@@ -28,6 +28,13 @@ function contains(parent: string, child: string) {
   return rel === '' || (rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
 }
 
+function sendError(error: unknown, reply: FastifyReply): void {
+  const e = error as { statusCode?: number; code?: string; message?: string } | null;
+  const status = typeof e?.statusCode === 'number' && e.statusCode >= 400 && e.statusCode < 600 ? e.statusCode : 500;
+  const code = typeof e?.code === 'string' && e.code ? e.code : 'INTERNAL_ERROR';
+  reply.status(status).send({ error: status === 500 ? '服务内部错误，请查看执行记录并重试。' : (e?.message || '请求失败。'), code });
+}
+
 export async function buildServer(options: ServerOptions) {
   const port = options.port ?? 3210;
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('Invalid server port.');
@@ -38,17 +45,17 @@ export async function buildServer(options: ServerOptions) {
   try { core = new Core(join(dataDir, 'workbench.sqlite')); }
   catch (error) { releaseLock(); throw error; }
   const scheduler = new Scheduler(core, dataDir, options.runtimes);
-  const app = Fastify({ logger: false, bodyLimit: 256 * 1024, trustProxy: false });
+  const app = Fastify({ logger: false, bodyLimit: 256 * 1024, trustProxy: false,
+    return503OnClosing: false, frameworkErrors: (error, _request, reply) => sendError(error, reply) });
   const probe = options.probe ?? (() => probeProviders());
   let connections: ProviderProbe[];
   try { connections = await probe(); await scheduler.restoreReviews(); }
   catch (error) { core.close(); releaseLock(); throw error; }
   const streams = new Set<() => void>();
 
-  app.setErrorHandler((error: unknown, _request, reply) => {
-    const e = error as { statusCode?: number; code?: string; message?: string };
-    const status = typeof e.statusCode === 'number' && e.statusCode >= 400 && e.statusCode < 600 ? e.statusCode : 500;
-    reply.status(status).send({ error: status === 500 ? '服务内部错误，请查看执行记录并重试。' : (e.message || '请求失败。'), code: e.code || 'INTERNAL_ERROR' });
+  app.setErrorHandler((error, _request, reply) => sendError(error, reply));
+  app.addHook('onRequest', async () => {
+    if (scheduler.isClosing) throw new HttpError('SERVER_CLOSING', '服务正在关闭。', 503);
   });
   const issuePairingCode = installSecurity(app, port);
 
@@ -238,15 +245,16 @@ export async function buildServer(options: ServerOptions) {
   });
 
   const webDir = options.webDir ?? resolve(dirname(fileURLToPath(import.meta.url)), '../../web/dist');
-  if (existsSync(join(webDir, 'index.html'))) {
+  const webBuilt = existsSync(join(webDir, 'index.html'));
+  if (webBuilt) {
     await app.register(fastifyStatic, { root: webDir, index: ['index.html'] });
-    app.setNotFoundHandler(async (request, reply) => {
-      if (request.url.startsWith('/api/')) return reply.code(404).send({ error: '接口不存在。', code: 'NOT_FOUND' });
-      return reply.sendFile('index.html');
-    });
   } else {
-    app.get('/', async (_request, reply) => reply.code(503).type('text/plain; charset=utf-8').send('网页尚未构建。请在项目目录执行 npm run build，然后重新启动。'));
+    app.get('/', async () => { throw new HttpError('WEB_NOT_BUILT', '网页尚未构建。请在项目目录执行 npm run build，然后重新启动。', 503); });
   }
+  app.setNotFoundHandler(async (request, reply) => {
+    if (webBuilt && !/^\/api(?:[/?]|$)/.test(request.url)) return reply.sendFile('index.html');
+    throw new HttpError('NOT_FOUND', '请求的资源不存在。', 404);
+  });
   app.addHook('preClose', async () => {
     for (const close of streams) close();
     await scheduler.close();

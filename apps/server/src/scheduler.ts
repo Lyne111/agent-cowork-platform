@@ -40,6 +40,8 @@ export class Scheduler {
 
   constructor(private core: Core, private dataDir: string, private runtimes: Partial<Record<Provider, RuntimeAdapter>> = {}, private services: { capture?: typeof captureArtifact } = {}) {}
 
+  get isClosing() { return this.closing; }
+
   isTaskBusy(taskId: string) { return [...this.preparing, ...this.active.keys()].some(runId => this.core.getRun(runId).taskId === taskId); }
 
   private waitForAnswer(record: { id: string; runId: string; status: 'pending' | 'answered' | 'expired'; answer: string | null }): Promise<string> {
