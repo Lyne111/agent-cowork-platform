@@ -369,7 +369,18 @@ try {
     exact: true,
   });
   await samePageBannerRetryBtn.waitFor();
+  const samePageBannerRespPromise = page.waitForResponse(
+    res =>
+      res.request().method() === 'POST' &&
+      res.url().endsWith(`/api/tasks/${encodeURIComponent(activeTaskId)}/comment`) &&
+      res.status() === 200,
+  );
   await samePageBannerRetryBtn.click();
+  await samePageBannerRespPromise;
+  await samePageBannerRetryBtn.waitFor({ state: 'hidden' });
+  await page.waitForFunction(
+    () => !(document.querySelector('button[aria-label="刷新记录"]') as HTMLButtonElement | null)?.disabled,
+  );
   await page.locator('.timeline').getByText('同页横幅重试清空草稿', { exact: true }).waitFor();
   assert.equal(bannerSamePageIds[0], bannerSamePageIds[1], '同页横幅重试必须沿用同一次 requestId。');
   assert.equal(
@@ -397,13 +408,29 @@ try {
   await samePageDraftRetryBtn.click();
   await waitBannerRetry;
   await page.getByLabel('补充任务讨论', { exact: true }).fill('横幅重放期间新草稿');
+  const samePageDraftRespPromise = page.waitForResponse(
+    res =>
+      res.request().method() === 'POST' &&
+      res.url().endsWith(`/api/tasks/${encodeURIComponent(activeTaskId)}/comment`) &&
+      res.status() === 200,
+  );
   releaseBannerRetry();
+  await samePageDraftRespPromise;
+  await samePageDraftRetryBtn.waitFor({ state: 'hidden' });
+  await page.waitForFunction(
+    () => !(document.querySelector('button[aria-label="刷新记录"]') as HTMLButtonElement | null)?.disabled,
+  );
   await page.locator('.timeline').getByText('横幅重放在途旧草稿', { exact: true }).waitFor();
+  assert.equal(
+    server.core.snapshot().events.filter(event => event.text === '横幅重放在途旧草稿').length,
+    1,
+  );
   assert.equal(
     await page.getByLabel('补充任务讨论', { exact: true }).inputValue(),
     '横幅重放期间新草稿',
     '横幅重试期间用户改写的新草稿不得被清空。',
   );
+  assert(await page.getByRole('button', { name: '记录讨论', exact: true }).isEnabled());
   await page.getByLabel('补充任务讨论', { exact: true }).fill('');
   await page.unroute(/\/api\/tasks\/[^/]+\/comment$/, bannerSamePageHandler);
 
@@ -444,7 +471,18 @@ try {
   await page.getByRole('button', { name: '记录讨论', exact: true }).click();
   await waitSecondComment;
   await page.getByLabel('补充任务讨论', { exact: true }).fill('发送期间的新草稿');
+  const secondCommentRespPromise = page.waitForResponse(
+    res =>
+      res.request().method() === 'POST' &&
+      res.url().endsWith(`/api/tasks/${encodeURIComponent(activeTaskId)}/comment`) &&
+      res.status() === 200,
+  );
   releaseSecondComment();
+  await secondCommentRespPromise;
+  await page.getByRole('button', { name: /^重试上次提交/ }).waitFor({ state: 'hidden' });
+  await page.waitForFunction(
+    () => !(document.querySelector('button[aria-label="刷新记录"]') as HTMLButtonElement | null)?.disabled,
+  );
   await page.locator('.timeline').getByText('真实落库后同页重试测试', { exact: true }).waitFor();
   assert.equal(samePageRequestIds.length, 2);
   assert.equal(samePageRequestIds[0], samePageRequestIds[1], '同页重试必须复用同一次 requestId。');
