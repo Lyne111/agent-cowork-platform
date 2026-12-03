@@ -1367,11 +1367,11 @@ export function AcceptanceForm({
                 {refreshingLatest ? '正在刷新…' : '查看最新成果'}
               </button>
             </div>
-            {refreshError && (
-              <div className="inline-error" role="alert">
-                {refreshError}
-              </div>
-            )}
+          </div>
+        )}
+        {refreshError && (
+          <div className="inline-error" role="alert">
+            {refreshError}
           </div>
         )}
         {!stale && notAwaiting && (
