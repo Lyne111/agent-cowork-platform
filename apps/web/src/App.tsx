@@ -504,6 +504,15 @@ export function App() {
   }
   const task = page.view === 'task' ? state?.tasks.find((task) => task.id === page.taskId) : undefined;
   const dispatchAvailable = !!state?.connections.some((connection) => connection.dispatchReady);
+  const unfinishedRuns = state
+    ? state.runs.filter((run) => {
+        if (['succeeded', 'failed', 'stopped'].includes(run.status)) return false;
+        const ownerTask = state.tasks.find((item) => item.id === run.taskId);
+        return !ownerTask || ownerTask.status !== 'completed';
+      })
+    : [];
+  const affectedTaskCount = new Set(unfinishedRuns.map((run) => run.taskId)).size;
+  const affectedRunCount = unfinishedRuns.length;
   const modalTitle =
     modal?.type === 'project'
       ? '添加本地项目'
@@ -675,16 +684,27 @@ export function App() {
           {state?.paused && (
             <div className="alert warning">
               <Icon name="pause" size={18} />
-              <span>新任务、复核和重试暂不派发。已发送的执行仍需单独确认停止。</span>
+              <span>
+                {affectedRunCount > 0
+                  ? `新任务、复核和重试暂不派发。当前有 ${affectedTaskCount} 个任务共 ${affectedRunCount} 条未结束执行可请求停止；已发送的执行仍需单独确认停止。`
+                  : '新任务、复核和重试暂不派发。当前没有未结束的执行。'}
+              </span>
               <button
                 className="text-button"
-                disabled={busy}
+                disabled={busy || affectedRunCount === 0}
+                title={affectedRunCount === 0 ? '当前没有未结束的执行需要停止' : undefined}
                 onClick={() => {
-                  if (window.confirm('向本工作台的所有活动任务请求停止？已有改动保留，未确认结束的工作区继续占用。'))
+                  if (
+                    window.confirm(
+                      `向 ${affectedTaskCount} 个活动任务的 ${affectedRunCount} 条未结束执行请求停止？其余没有未结束执行的任务不会被冻结；已有改动保留，未确认结束的工作区继续占用。`,
+                    )
+                  )
                     void mutate('/api/control/stop-all', {}, '已向活动任务请求停止，结束状态将逐项核对');
                 }}
               >
-                请求停止全部
+                {affectedRunCount > 0
+                  ? `请求停止全部（${affectedTaskCount} 个任务 / ${affectedRunCount} 条执行）`
+                  : '请求停止全部（0 项）'}
               </button>
             </div>
           )}

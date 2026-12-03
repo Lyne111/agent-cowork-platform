@@ -236,6 +236,11 @@ try {
 
   await page.getByRole('button', { name: '暂停派单', exact: true }).click();
   await page.getByRole('button', { name: '恢复派单', exact: true }).waitFor();
+  await page.getByText('当前没有未结束的执行。', { exact: false }).waitFor();
+  assert(
+    await page.getByRole('button', { name: '请求停止全部（0 项）', exact: true }).isDisabled(),
+    'Stop-all button must be disabled when there are zero unfinished runs.',
+  );
   // End one stream after a complete frame, then fail /api/state twice before recovering via retry/reconnect.
   const activeTaskId = decodeURIComponent(new URL(page.url()).hash.replace(/^#tasks\//, '').split('?')[0]);
   let interruptedAt: number | undefined;
@@ -455,6 +460,45 @@ try {
   assert.equal(capturedSkipPayload?.reason, '已核对第二版后跳过');
   await page.unroute('**/api/state', skipStateHandler);
   await page.unroute(/\/api\/tasks\/[^/]+\/skip-review$/, skipPostHandler);
+
+  // Stop-all shows affected task/run counts and enables when unfinished runs exist.
+  let stopAllPosted = false;
+  const stopAllStateHandler = async (route: Parameters<Parameters<typeof page.route>[1]>[0]) => {
+    const response = await route.fetch();
+    const body = await response.json();
+    body.paused = true;
+    const baseRun = body.runs[0];
+    if (baseRun && body.tasks.length >= 2) {
+      body.runs.push(
+        { ...baseRun, id: 'active-run-1', taskId: body.tasks[0].id, status: 'running' },
+        { ...baseRun, id: 'active-run-2', taskId: body.tasks[1].id, status: 'queued' },
+      );
+    }
+    await route.fulfill({ response, json: body });
+  };
+  const stopAllPostHandler = async (route: Parameters<Parameters<typeof page.route>[1]>[0]) => {
+    stopAllPosted = true;
+    await route.fulfill({ status: 200, contentType: 'application/json', body: '[]' });
+  };
+  await page.route('**/api/state', stopAllStateHandler);
+  await page.route('**/api/control/stop-all', stopAllPostHandler);
+  await page.getByRole('button', { name: '刷新记录', exact: true }).click();
+  await page.getByText('当前有 2 个任务共 2 条未结束执行可请求停止', { exact: false }).waitFor();
+  const stopAllBtn = page.getByRole('button', { name: '请求停止全部（2 个任务 / 2 条执行）', exact: true });
+  assert(await stopAllBtn.isEnabled(), 'Stop-all button must be enabled when unfinished runs exist.');
+  let dialogText = '';
+  page.once('dialog', async dialog => {
+    dialogText = dialog.message();
+    await dialog.accept();
+  });
+  await stopAllBtn.click();
+  await page.getByRole('status').filter({ hasText: '已向活动任务请求停止' }).waitFor();
+  assert.match(dialogText, /2 个活动任务的 2 条未结束执行/);
+  assert(stopAllPosted, 'Confirming stop-all must trigger /api/control/stop-all.');
+  await page.unroute('**/api/state', stopAllStateHandler);
+  await page.unroute('**/api/control/stop-all', stopAllPostHandler);
+  await page.getByRole('button', { name: '刷新记录', exact: true }).click();
+  await page.getByRole('button', { name: '暂停派单', exact: true }).waitFor();
 
   assert.deepEqual(errors, [], 'Browser must not report uncaught runtime errors.');
   console.log('Browser smoke passed: pairing, reload, SSE reconnection, rule export, artifact preview/download, project and task workflows, desktop/mobile layout.');
