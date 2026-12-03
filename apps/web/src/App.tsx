@@ -830,7 +830,7 @@ export function App() {
               <span className={online ? 'online-dot' : 'offline-dot'} />
               {online ? '本地服务已连接' : loading ? '正在连接服务' : '实时连接已断开'}
             </div>
-            <small>v0.2.0</small>
+            <small>v0.2.1</small>
           </div>
         </aside>
         <div className="main-shell">
