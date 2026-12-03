@@ -12,7 +12,7 @@ const now = () => new Date().toISOString();
 const id = () => randomUUID();
 const providers: Provider[] = ['codex','antigravity','deepseek-harness'];
 type ContinueArtifactInput = { requestId: string; taskId: string; expectedVersion: number; artifactId: string };
-type VerifiedArtifact = { runId: string; baseCommit: string; artifactHash: string; snapshotPath: string };
+type VerifiedArtifact = { runId: string; baseCommit: string; artifactHash: string };
 type StateSnapshot = Omit<Snapshot, 'tasks'> & { tasks: (Task & { continuable?: boolean })[]; queueBlocks: Record<string, QueueBlock>; lastEventSeq: number };
 
 export class Core {
@@ -282,6 +282,7 @@ export class Core {
       this.refreshTask(task.id);
     });
   }
+  /** Only the trusted runtime's verdict for this run belongs in review.saved. */
   addReview(input: { runId: string; artifactId: string; verdict: Review['verdict']; text: string }): Review {
     return this.store.transaction(()=>{
       const run=this.getRun(input.runId);const task=this.getTask(run.taskId);
@@ -303,7 +304,7 @@ export class Core {
         && current.baseCommit === verified.baseCommit, 'STALE_ARTIFACT', '成果快照与当前实现执行或基准不匹配。');
       const task = this.bump(this.getTask(input.taskId), { frozen: false, freezeReason: null });
       this.log(task, 'task.artifact_continued', 'user', '用户已核对并继续当前成果。', current.runId);
-      this.enqueueMissingReviews(current, verified.snapshotPath);
+      this.refreshTask(task.id);
       return this.getTask(task.id);
     });
   }

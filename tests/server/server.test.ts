@@ -109,14 +109,15 @@ async function legacyHandoff(f: Awaited<ReturnType<typeof fixture>>) {
   return { task, run, artifact, snapshot };
 }
 
-async function legacyVerdictFreeze(f: Awaited<ReturnType<typeof fixture>>, stopped = false) {
+async function legacyVerdictFreeze(f: Awaited<ReturnType<typeof fixture>>, stopped = false, queuedCount = 2) {
   const { task, run, artifact, snapshot } = await legacyHandoff(f);
-  const reviewRuns = task.reviewerIds.map(profileId => {
+  for (const profileId of task.reviewerIds) {
     const profile = f.core.getProfile(profileId);
     f.core.saveProfile({ ...profile, enabled: true, expectedVersion: profile.version });
-    return f.core.enqueueReview({ requestId: `review:${run.id}:${profileId}`, taskId: task.id,
-      profileId, artifactId: artifact.id, workspacePath: snapshot.snapshotPath });
-  });
+  }
+  const reviewRuns = task.reviewerIds.slice(0, queuedCount).map(profileId =>
+    f.core.enqueueReview({ requestId: `review:${run.id}:${profileId}`, taskId: task.id,
+      profileId, artifactId: artifact.id, workspacePath: snapshot.snapshotPath }));
   const first = f.core.claimNext()!;
   if (stopped) f.core.requestStop(task.id);
   f.core.recordEvent({ id: 'legacy-result', runId: first.id, source: 'tool', type: 'run.succeeded',
@@ -146,7 +147,7 @@ test('continue-artifact verifies the legacy freeze and resumes the original sibl
     const body = { version: task.version, artifactId: artifact.id, requestId: 'continue-current' };
     await f.app.close();
     for (let i = 0; i < 2; i++) {
-      const server = await buildServer({ dataDir: f.dataDir, probe: async () => [], runtimes: { antigravity: runtime } });
+      const server = await buildServer({ dataDir: f.dataDir, probe: async () => [], runtimes: { 'deepseek-harness': runtime, antigravity: runtime } });
       try {
         const headers = await pairHeaders(server);
         const state = (await server.app.inject({ url: '/api/state', headers })).json();
@@ -170,12 +171,47 @@ test('continue-artifact verifies the legacy freeze and resumes the original sibl
         assert.equal((await post({ ...body, artifactId: 'changed' })).json().code, 'REQUEST_CONFLICT');
         assert.deepEqual(server.core.snapshot().runs.filter(r => r.role === 'review').map(r => r.id), reviewRuns.map(r => r.id));
         assert.equal(server.core.getRun(reviewRuns[0].id).evidence, 'Verified process exit.');
+        const genuine = server.core.snapshot().reviews;
+        assert.deepEqual(genuine.map(review => [review.runId, review.text]), [[reviewRuns[1].id, 'Checked.']]);
         const skipped = await server.app.inject({ method: 'POST', url: `/api/tasks/${task.id}/skip-review`, headers,
           payload: { artifactId: artifact.id, profileId: reviewRuns[0].profileId, version: server.core.getTask(task.id).version, reason: '人工核对' } });
         assert.equal(skipped.statusCode, 200);
+        assert.equal(skipped.json().skipped, true);
+        assert.equal(skipped.json().runId, null);
+        assert.deepEqual(server.core.eventsAfter(0).filter(e => e.type === 'review.saved').map(e => [e.runId, e.source, e.text]),
+          [[reviewRuns[1].id, 'agent', 'Checked.']]);
+        assert.deepEqual(server.core.eventsAfter(0).filter(e => e.text === '人工核对').map(e => [e.type, e.source]), [['review.skipped', 'user']]);
         assert.equal(server.core.getTask(task.id).status, 'awaiting_acceptance');
       } finally { await server.app.close(); }
     }
+  } finally { await f.cleanup(); }
+});
+
+test('continue-artifact only resumes existing runs and accepts no user-supplied verdict', async () => {
+  const sent: string[] = [];
+  const runtime: RuntimeAdapter = { supports: () => true, async submit(run) {
+    sent.push(run.id); return { status: 'succeeded', evidence: 'Unexpected dispatch.' };
+  }, async cancel() {} };
+  const f = await fixture({ 'deepseek-harness': runtime, antigravity: runtime });
+  try {
+    const { task, artifact, reviewRuns } = await legacyVerdictFreeze(f, false, 1);
+    const before = f.core.snapshot();
+    const url = `/api/tasks/${task.id}/continue-artifact`;
+    const body = { requestId: 'confirmed', version: task.version, artifactId: artifact.id };
+    const verdict = { verdict: 'pass', text: 'A user supplied this opinion.' };
+    const extra = await f.post(url, { ...body, review: verdict });
+    assert.equal(extra.statusCode, 400);
+    assert.equal(extra.json().code, 'INVALID_INPUT');
+    assert.equal((await f.post(`/api/runs/${reviewRuns[0].id}/review`, verdict)).statusCode, 404);
+    assert.equal((await f.post(url, body)).statusCode, 200);
+    await f.scheduler.idle();
+    const after = f.core.snapshot();
+    assert.deepEqual(after.runs, before.runs);
+    assert.deepEqual(after.commands.filter(command => command.runId), before.commands.filter(command => command.runId));
+    assert.deepEqual(after.reviews, []);
+    assert.deepEqual(sent, []);
+    assert.equal(after.tasks[0].frozen, false);
+    assert.equal(after.events.some(e => e.text === verdict.text), false);
   } finally { await f.cleanup(); }
 });
 
