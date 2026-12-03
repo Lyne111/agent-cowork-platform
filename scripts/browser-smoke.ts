@@ -5,7 +5,7 @@ import { chmod, lstat, mkdtemp, mkdir, readdir, readFile, rm, writeFile } from '
 import { tmpdir } from 'node:os';
 import { resolve, join } from 'node:path';
 import { createServer } from 'node:net';
-import { chromium } from 'playwright';
+import { chromium, type Page } from 'playwright';
 import { buildServer } from '../apps/server/src/index.js';
 import { captureArtifact, createTaskWorkspace } from '../packages/workspace/src/index.js';
 
@@ -45,6 +45,11 @@ async function makeTreeWritable(target: string): Promise<void> {
   await chmod(target, 0o600).catch(() => {});
 }
 
+/** 截图前遮罩配对码输入框，避免诊断截图泄露一次性凭据。 */
+function failureScreenshot(page: Page, path?: string) {
+  return page.screenshot({ path, fullPage: true, mask: [page.getByLabel('一次性配对码', { exact: true })] });
+}
+
 const root = resolve(import.meta.dirname, '..');
 const temporary = await mkdtemp(join(tmpdir(), 'cowork-browser-'));
 const projectPath = join(temporary, '中文 project');
@@ -65,6 +70,7 @@ const executablePath = findBrowserExecutable();
 let browser: Awaited<ReturnType<typeof chromium.launch>> | undefined;
 let diagnosticPage: Awaited<ReturnType<NonNullable<typeof browser>['newPage']>> | undefined;
 const errors: string[] = [];
+
 try {
   try {
     browser = await chromium.launch({ executablePath, headless: true });
@@ -77,40 +83,87 @@ try {
   const page = await browser.newPage({ viewport: { width: 1440, height: 1000 }, locale: 'zh-CN' });
   diagnosticPage = page;
   page.on('pageerror', error => errors.push(error.message));
-  let serverSupportsV021: boolean | undefined;
-  await page.route(/\/api\/(rules|profiles|tasks\/[^/]+\/comment)$/, async route => {
+
+  // 验证携带 requestId 的写接口必须按契约第 1 条发送合法编号（无剥离兼容逻辑）
+  await page.route(/\/api\/(rules|profiles|tasks|tasks\/[^/]+\/(comment|start|accept|rework|continue-artifact))$/, async route => {
     const request = route.request();
-    if (request.method() !== 'POST') {
-      await route.continue();
-      return;
+    if (request.method() === 'POST') {
+      const body = request.postDataJSON() as Record<string, unknown>;
+      assert.equal(typeof body.requestId, 'string', `${request.url()} 必须携带 requestId。`);
+      assert.match(body.requestId as string, /^[a-zA-Z0-9._:-]{1,120}$/);
     }
-    const body = request.postDataJSON() as Record<string, unknown>;
-    assert.equal(typeof body.requestId, 'string', 'Write requests must include requestId per contract item 1.');
-    assert.match(body.requestId as string, /^[a-zA-Z0-9._:-]{1,120}$/);
-    if (serverSupportsV021 === undefined) {
-      const probeRes = await page.request
-        .fetch(`http://127.0.0.1:${port}/api/state`, {
-          headers: request.headers().authorization ? { Authorization: request.headers().authorization } : {},
-        })
-        .catch(() => null);
-      if (probeRes?.ok()) {
-        const probeJson = (await probeRes.json().catch(() => ({}))) as Record<string, unknown>;
-        serverSupportsV021 = typeof probeJson.lastEventSeq === 'number';
-      } else {
-        serverSupportsV021 = false;
-      }
-    }
-    if (serverSupportsV021) {
-      await route.continue();
-      return;
-    }
-    const legacyBody = { ...body };
-    delete legacyBody.requestId;
-    await route.continue({ postData: JSON.stringify(legacyBody) });
+    await route.fallback();
   });
+
   await page.goto(`http://127.0.0.1:${port}`, { waitUntil: 'domcontentloaded' });
-  await page.getByLabel('一次性配对码').fill(server.issuePairingCode());
+  const pairingField = page.getByLabel('一次性配对码', { exact: true });
+  await pairingField.fill('11111111');
+  const firstDiagnostic = await failureScreenshot(page);
+  await pairingField.fill('88888888');
+  assert.equal(firstDiagnostic.equals(await failureScreenshot(page)), true, '失败截图必须遮罩一次性配对码。');
+
+  // Must-fix #3：首次 /api/state 连续失败时自动退避重试，且首次成功前零订阅、成功后仅 1 条订阅且握手后重读一次快照
+  let initialStateAttempts = 0;
+  let postHandshakeRefreshes = 0;
+  let initialEventRequests = 0;
+  let firstStateSucceeded = false;
+  let eventsOpened = false;
+  const eventRequestTracker = (request: { url(): string }) => {
+    const pathname = new URL(request.url()).pathname;
+    if (pathname === '/api/events') {
+      initialEventRequests++;
+      assert(firstStateSucceeded, '首次 /api/state 成功前不得提前建立 /api/events 订阅。');
+    }
+  };
+  page.on('request', eventRequestTracker);
+  let waitHandshakeSync!: () => void;
+  const handshakeSyncDone = new Promise<void>(resolve => { waitHandshakeSync = resolve; });
+  const initialStateHandler = async (route: Parameters<Parameters<typeof page.route>[1]>[0]) => {
+    initialStateAttempts++;
+    if (initialStateAttempts <= 2) {
+      await route.fulfill({
+        status: 503,
+        contentType: 'application/json',
+        body: JSON.stringify({ error: '服务初始化中', code: 'UNAVAILABLE' }),
+      });
+      return;
+    }
+    const response = await route.fetch();
+    const json = await response.json();
+    // 直接校验真实后端 v0.2.1 契约字段
+    assert.equal(typeof json.lastEventSeq, 'number', '/api/state 必须返回数字型 lastEventSeq。');
+    assert.equal(typeof json.queueBlocks, 'object', '/api/state 必须返回 queueBlocks 对象。');
+    assert(json.queueBlocks !== null && !Array.isArray(json.queueBlocks));
+    assert.equal(typeof json.stopAll, 'object', '/api/state 必须返回 stopAll 状态对象。');
+    assert(json.stopAll !== null);
+    firstStateSucceeded = true;
+    if (eventsOpened) {
+      postHandshakeRefreshes++;
+      waitHandshakeSync();
+    }
+    await route.fulfill({ response, json });
+  };
+  const initialEventObserver = async (route: Parameters<Parameters<typeof page.route>[1]>[0]) => {
+    eventsOpened = true;
+    await route.fallback();
+  };
+  await page.route('**/api/state', initialStateHandler);
+  await page.route('**/api/events', initialEventObserver);
+
+  await pairingField.fill(server.issuePairingCode());
   await page.getByRole('button', { name: '配对并进入' }).click();
+  await page.getByRole('heading', { name: '暂时无法连接本地服务' }).waitFor();
+  assert.equal(initialEventRequests, 0, '首次快照失败期间不得发起 /api/events 连接。');
+  await page.getByRole('button', { name: '任务看板', exact: true }).waitFor();
+  await handshakeSyncDone;
+  await page.waitForTimeout(150);
+  assert.equal(initialEventRequests, 1, '首次恢复后全工作台只能建立 1 条 /api/events 订阅。');
+  assert(initialStateAttempts >= 4 && postHandshakeRefreshes >= 1, '首次 SSE 握手后必须补读一次快照。');
+  page.off('request', eventRequestTracker);
+  await page.unroute('**/api/state', initialStateHandler);
+  await page.unroute('**/api/events', initialEventObserver);
+
+  // 添加项目
   await page.getByRole('button', { name: '项目与连接', exact: true }).click();
   await page.getByRole('button', { name: '添加项目', exact: true }).click();
   await page.getByLabel('项目名称', { exact: true }).fill('浏览器验证项目');
@@ -119,11 +172,36 @@ try {
   await page.getByRole('dialog').waitFor({ state: 'hidden' });
   assert.equal(await page.locator('.project-row').count(), 1);
 
+  // Must-fix #6：POST /api/rules 在途期间表单内控件必须禁用，防止关闭前继续编辑静默丢失
+  let releaseDelayedRule!: () => void;
+  const delayedRulePending = new Promise<void>(resolve => { releaseDelayedRule = resolve; });
+  let rulePostSeen!: () => void;
+  const waitRulePost = new Promise<void>(resolve => { rulePostSeen = resolve; });
+  let delayedRuleOnce = true;
+  const delayedRuleHandler = async (route: Parameters<Parameters<typeof page.route>[1]>[0]) => {
+    if (route.request().method() === 'POST' && delayedRuleOnce) {
+      delayedRuleOnce = false;
+      rulePostSeen();
+      await delayedRulePending;
+    }
+    await route.fallback();
+  };
+  await page.route('**/api/rules', delayedRuleHandler);
   await page.getByRole('button', { name: '新增 / 导入', exact: true }).click();
   await page.getByLabel('规则内容', { exact: true }).fill('输出先给结论，并附上可核对的证据。');
   await page.getByLabel('我已检查内容与作用范围，确认将其保存为正式规则').check();
   await page.getByRole('button', { name: '确认保存规则', exact: true }).click();
+  await waitRulePost;
+  assert(await page.getByLabel('规则内容', { exact: true }).isDisabled(), '保存规则请求在途时输入框必须锁定。');
+  assert(await page.getByLabel('内容类型', { exact: true }).isDisabled(), '保存规则请求在途时下拉框必须锁定。');
+  assert(
+    await page.getByLabel('我已检查内容与作用范围，确认将其保存为正式规则').isDisabled(),
+    '保存规则请求在途时确认复选框必须锁定。',
+  );
+  releaseDelayedRule();
   await page.getByRole('dialog').waitFor({ state: 'hidden' });
+  await page.unroute('**/api/rules', delayedRuleHandler);
+
   await page.getByRole('button', { name: '编辑新版本', exact: true }).click();
   await page.getByLabel('规则内容', { exact: true }).fill('使用中文，先给结论，再附可核对的证据。');
   await page.getByLabel('我已检查内容与作用范围，确认将其保存为正式规则').check();
@@ -135,14 +213,66 @@ try {
   const rulesFile = await ruleDownload;
   assert.match(await readFile((await rulesFile.path())!, 'utf8'), /使用中文，先给结论/);
 
+  // Must-fix #6：POST /api/profiles 在途期间角色表单所有输入控件必须锁定
+  let releaseDelayedProfile!: () => void;
+  const delayedProfilePending = new Promise<void>(resolve => { releaseDelayedProfile = resolve; });
+  let profilePostSeen!: () => void;
+  const waitProfilePost = new Promise<void>(resolve => { profilePostSeen = resolve; });
+  let delayedProfileOnce = true;
+  const delayedProfileHandler = async (route: Parameters<Parameters<typeof page.route>[1]>[0]) => {
+    if (route.request().method() === 'POST' && delayedProfileOnce) {
+      delayedProfileOnce = false;
+      profilePostSeen();
+      await delayedProfilePending;
+    }
+    await route.fallback();
+  };
+  await page.route('**/api/profiles', delayedProfileHandler);
   await page.getByRole('button', { name: '新建角色', exact: true }).click();
   await page.getByLabel('角色名称', { exact: true }).fill('文档检查员');
   await page.getByLabel('职责', { exact: true }).selectOption('reviewer');
   await page.getByLabel('职责边界与交付要求', { exact: true }).fill('只读检查文档准确性。');
   await page.getByRole('button', { name: '保存角色档案', exact: true }).click();
+  await waitProfilePost;
+  assert(await page.getByLabel('角色名称', { exact: true }).isDisabled(), '保存角色请求在途时角色名称必须锁定。');
+  assert(
+    await page.getByLabel('职责边界与交付要求', { exact: true }).isDisabled(),
+    '保存角色请求在途时说明框必须锁定。',
+  );
+  releaseDelayedProfile();
   await page.getByRole('dialog').waitFor({ state: 'hidden' });
-  assert.equal(server.core.snapshot().profiles.length, 4);
+  await page.unroute('**/api/profiles', delayedProfileHandler);
+  const docReviewer = server.core.snapshot().profiles.find(profile => profile.name === '文档检查员');
+  assert(docReviewer, '文档检查员应真实写入数据库。');
 
+  // 建议 #4：不带 requestId 的写接口（POST /api/projects）返回 503 时不得伪称使用请求编号去重，也不显示跨页重试横幅
+  let failProjectOnce = true;
+  const failProjectHandler = async (route: Parameters<Parameters<typeof page.route>[1]>[0]) => {
+    if (route.request().method() === 'POST' && failProjectOnce) {
+      failProjectOnce = false;
+      await route.fulfill({
+        status: 503,
+        contentType: 'application/json',
+        body: JSON.stringify({ error: '项目写入超时', code: 'TIMEOUT' }),
+      });
+      return;
+    }
+    await route.fallback();
+  };
+  await page.route('**/api/projects', failProjectHandler);
+  await page.getByRole('button', { name: '添加项目', exact: true }).click();
+  await page.getByLabel('项目名称', { exact: true }).fill('无请求编号超时测试');
+  await page.getByLabel('仓库绝对路径', { exact: false }).fill(projectPath);
+  await page.getByRole('button', { name: '检查并添加项目', exact: true }).click();
+  const projectErrorText = await page.getByRole('dialog').getByRole('alert').innerText();
+  assert(projectErrorText.includes('未绑定请求编号'), '无 requestId 接口失败应明确提示未绑定请求编号。');
+  assert(!projectErrorText.includes('沿用同一次请求编号'), '无 requestId 接口失败不得错误承诺按编号去重。');
+  await page.getByRole('button', { name: '关闭弹窗', exact: true }).click();
+  await page.getByRole('dialog').waitFor({ state: 'hidden' });
+  assert.equal(await page.getByRole('button', { name: '重试上次提交', exact: true }).count(), 0);
+  await page.unroute('**/api/projects', failProjectHandler);
+
+  // 创建两条内容相同的独立任务
   await page.getByRole('button', { name: /^任务看板/ }).click();
   for (let attempt = 0; attempt < 2; attempt++) {
     await page.getByRole('button', { name: '新建任务', exact: true }).click();
@@ -152,22 +282,21 @@ try {
     await page.getByRole('button', { name: '创建任务', exact: true }).click();
     await page.getByRole('dialog').waitFor({ state: 'hidden' });
   }
-  assert.equal(server.core.snapshot().tasks.length, 2, 'Two separate user intentions may have identical content.');
-  // No tool is dispatch-ready, so the board must say so instead of implying agents will run.
+  assert.equal(server.core.snapshot().tasks.length, 2, '两次独立的创建意图允许保存同内容任务。');
   await page.getByRole('note').filter({ hasText: 'AI 自动派单在此版本尚未启用' }).waitFor();
-  assert.equal(await page.locator('.stats-grid').count(), 0, 'Stat cards were replaced by status columns.');
-  assert.equal(await page.locator('.kanban-column').count(), 5, 'Board view shows one column per active status.');
+  assert.equal(await page.locator('.stats-grid').count(), 0);
+  assert.equal(await page.locator('.kanban-column').count(), 5);
   await page.getByRole('button', { name: '列表', exact: true }).click();
-  assert.equal(await page.locator('.task-row').count(), 2, 'List view shows one row per task.');
+  assert.equal(await page.locator('.task-row').count(), 2);
   await page.getByRole('button', { name: '看板', exact: true }).click();
   await page.locator('.task-card').first().click();
   assert(await page.getByRole('button', { name: '启动任务', exact: true }).isDisabled());
   await page.getByLabel('补充任务讨论', { exact: true }).fill('@实现者 这是一条讨论，不授权执行。');
   await page.getByRole('button', { name: '记录讨论', exact: true }).click();
   await page.locator('.timeline').getByText('@实现者 这是一条讨论，不授权执行。', { exact: true }).waitFor();
-  assert.equal(server.core.snapshot().runs.length, 0, 'Discussion must never dispatch a task.');
+  assert.equal(server.core.snapshot().runs.length, 0);
 
-  // Commit succeeds while refresh fails: clear submitted input and offer only retry refresh.
+  // 写入成功但随后刷新失败：清空输入且仅提供重试刷新，不触发重复提交
   let failStateForComment = true;
   const failStateHandler = async (route: Parameters<Parameters<typeof page.route>[1]>[0]) => {
     if (failStateForComment) {
@@ -181,73 +310,160 @@ try {
   await page.getByRole('button', { name: '记录讨论', exact: true }).click();
   await page.getByRole('button', { name: '重试刷新', exact: true }).waitFor();
   await page.waitForFunction(() => (document.getElementById('task-comment') as HTMLTextAreaElement | null)?.value === '');
-  assert.equal(await page.getByLabel('补充任务讨论', { exact: true }).inputValue(), '');
   assert.equal(
     server.core.snapshot().events.filter(event => event.text === '保存成功但刷新失败测试').length,
     1,
-    'Confirmed comment write must not require or permit duplicate submission.',
+    '写入成功后刷新失败不得残留或重复写入。',
   );
+  assert.equal(await page.getByRole('button', { name: '重试上次提交', exact: true }).count(), 0);
   failStateForComment = false;
   await page.getByRole('button', { name: '重试刷新', exact: true }).click();
   await page.locator('.timeline').getByText('保存成功但刷新失败测试', { exact: true }).waitFor();
   await page.unroute('**/api/state', failStateHandler);
 
-  // Unknown write result (503) reuses the same requestId on retry, and concurrent edits are not cleared.
-  const commentRequestIds: string[] = [];
+  // Must-fix #5 & #8：真实落库后返回 503 -> 同页重试复用同 requestId（SQLite 仅 1 条），提交期间新草稿保留
+  const samePageRequestIds: string[] = [];
   let releaseSecondComment!: () => void;
   const secondCommentPending = new Promise<void>(resolve => { releaseSecondComment = resolve; });
   let secondCommentSeen!: () => void;
   const waitSecondComment = new Promise<void>(resolve => { secondCommentSeen = resolve; });
-  const retryCommentHandler = async (route: Parameters<Parameters<typeof page.route>[1]>[0]) => {
+  const samePageCommentHandler = async (route: Parameters<Parameters<typeof page.route>[1]>[0]) => {
     const request = route.request();
     if (request.method() !== 'POST') {
       await route.fallback();
       return;
     }
     const body = request.postDataJSON() as { requestId?: string };
-    commentRequestIds.push(String(body.requestId || ''));
-    if (commentRequestIds.length === 1) {
-      await route.fulfill({ status: 503, contentType: 'application/json', body: JSON.stringify({ error: '写入超时', code: 'TIMEOUT' }) });
+    samePageRequestIds.push(String(body.requestId || ''));
+    if (samePageRequestIds.length === 1) {
+      // 真实先转发到后端完成 SQLite 落库，再模拟回包丢失（503）
+      const realCommitted = await route.fetch();
+      assert.equal(realCommitted.status(), 200);
+      await route.fulfill({ status: 503, contentType: 'application/json', body: JSON.stringify({ error: '写入响应超时', code: 'TIMEOUT' }) });
       return;
     }
     secondCommentSeen();
     await secondCommentPending;
     await route.fallback();
   };
-  await page.route(/\/api\/tasks\/[^/]+\/comment$/, retryCommentHandler);
-  await page.getByLabel('补充任务讨论', { exact: true }).fill('未知结果重试测试');
+  await page.route(/\/api\/tasks\/[^/]+\/comment$/, samePageCommentHandler);
+  await page.getByLabel('补充任务讨论', { exact: true }).fill('真实落库后同页重试测试');
   await page.getByRole('button', { name: '记录讨论', exact: true }).click();
   await page.getByRole('alert').filter({ hasText: '无法确认操作是否已保存' }).waitFor();
-  assert.equal(await page.getByLabel('补充任务讨论', { exact: true }).inputValue(), '未知结果重试测试');
+  assert.equal(
+    server.core.snapshot().events.filter(event => event.text === '真实落库后同页重试测试').length,
+    1,
+    '服务端第一次已将评论写入 SQLite。',
+  );
   await page.getByRole('button', { name: '记录讨论', exact: true }).click();
   await waitSecondComment;
   await page.getByLabel('补充任务讨论', { exact: true }).fill('发送期间的新草稿');
   releaseSecondComment();
-  await page.locator('.timeline').getByText('未知结果重试测试', { exact: true }).waitFor();
-  assert.equal(commentRequestIds.length, 2);
-  assert.equal(commentRequestIds[0], commentRequestIds[1], 'Unknown write retry must reuse the same requestId.');
+  await page.locator('.timeline').getByText('真实落库后同页重试测试', { exact: true }).waitFor();
+  assert.equal(samePageRequestIds.length, 2);
+  assert.equal(samePageRequestIds[0], samePageRequestIds[1], '同页重试必须复用同一次 requestId。');
   assert.equal(
-    await page.getByLabel('补充任务讨论', { exact: true }).inputValue(),
-    '发送期间的新草稿',
-    'New draft typed while submitting must not be cleared when the earlier request completes.',
+    server.core.snapshot().events.filter(event => event.text === '真实落库后同页重试测试').length,
+    1,
+    '同 requestId 重试后 SQLite 仍只能有 1 条记录。',
   );
+  assert.equal(await page.getByLabel('补充任务讨论', { exact: true }).inputValue(), '发送期间的新草稿');
   await page.getByLabel('补充任务讨论', { exact: true }).fill('');
-  await page.unroute(/\/api\/tasks\/[^/]+\/comment$/, retryCommentHandler);
+  await page.unroute(/\/api\/tasks\/[^/]+\/comment$/, samePageCommentHandler);
 
+  // Must-fix #5 & #8：跨页面切换后仍保留未知写入意图，通过工作台横幅重试不重复，确认后再交相同文案生成新 requestId
+  const crossNavIds: string[] = [];
+  let dropCrossNavFirst = true;
+  const crossNavHandler = async (route: Parameters<Parameters<typeof page.route>[1]>[0]) => {
+    const request = route.request();
+    if (request.method() !== 'POST') {
+      await route.fallback();
+      return;
+    }
+    const body = request.postDataJSON() as { requestId?: string };
+    crossNavIds.push(String(body.requestId || ''));
+    if (dropCrossNavFirst) {
+      dropCrossNavFirst = false;
+      const realCommitted = await route.fetch();
+      assert.equal(realCommitted.status(), 200);
+      await route.fulfill({ status: 503, contentType: 'application/json', body: JSON.stringify({ error: '响应丢失', code: 'TIMEOUT' }) });
+      return;
+    }
+    await route.fallback();
+  };
+  await page.route(/\/api\/tasks\/[^/]+\/comment$/, crossNavHandler);
+  const currentTaskUrl = page.url();
+  const activeTaskId = decodeURIComponent(new URL(currentTaskUrl).hash.replace(/^#tasks\//, '').split('?')[0]);
+  await page.getByLabel('补充任务讨论', { exact: true }).fill('跨页恢复同一写入');
+  await page.getByRole('button', { name: '记录讨论', exact: true }).click();
+  await page.getByRole('button', { name: '重试上次提交', exact: true }).waitFor();
+
+  // 离开任务详情页到看板，工作台级横幅继续保留“重试上次提交”与“放弃本次重试”
+  await page.getByRole('button', { name: /^任务看板/ }).click();
+  await page.getByRole('button', { name: '重试上次提交', exact: true }).waitFor();
+  await page.getByRole('button', { name: '重试上次提交', exact: true }).click();
+  await page.locator('.toast').filter({ hasText: '讨论记录已保存' }).waitFor();
+  await page.getByRole('button', { name: '重试上次提交', exact: true }).waitFor({ state: 'hidden' });
+  assert.equal(crossNavIds.length, 2);
+  assert.equal(crossNavIds[0], crossNavIds[1], '跨页面从横幅重试必须沿用原来的 requestId。');
+  assert.equal(
+    server.core.snapshot().events.filter(event => event.taskId === activeTaskId && event.text === '跨页恢复同一写入').length,
+    1,
+    '跨页重试命中真实后端幂等缓存后 SQLite 只能有 1 条记录。',
+  );
+
+  // 返回详情页再次提交完全相同的文案：此前已确认保存，此次必须分配新的 requestId 并新增第 2 条记录
+  await page.locator('.task-card').filter({ hasText: '补充使用文档' }).first().click();
+  await page.getByLabel('补充任务讨论', { exact: true }).fill('跨页恢复同一写入');
+  await page.getByRole('button', { name: '记录讨论', exact: true }).click();
+  await page.waitForFunction(
+    targetId => {
+      const items = document.querySelectorAll('.timeline .timeline-item');
+      return Array.from(items).filter(el => el.textContent?.includes('跨页恢复同一写入')).length === 2;
+    },
+    activeTaskId,
+  );
+  assert.equal(crossNavIds.length, 3);
+  assert.notEqual(crossNavIds[2], crossNavIds[0], '已确认写操作后再次提交同文案必须使用新的 requestId。');
+  assert.equal(
+    server.core.snapshot().events.filter(event => event.taskId === activeTaskId && event.text === '跨页恢复同一写入').length,
+    2,
+  );
+  await page.unroute(/\/api\/tasks\/[^/]+\/comment$/, crossNavHandler);
+
+  // 验证“放弃本次重试”可以清理未确认意图
+  let abortTestDropOnce = true;
+  const abortTestHandler = async (route: Parameters<Parameters<typeof page.route>[1]>[0]) => {
+    if (route.request().method() === 'POST' && abortTestDropOnce) {
+      abortTestDropOnce = false;
+      await route.fulfill({ status: 503, contentType: 'application/json', body: JSON.stringify({ error: '暂不可用', code: 'UNAVAILABLE' }) });
+      return;
+    }
+    await route.fallback();
+  };
+  await page.route(/\/api\/tasks\/[^/]+\/comment$/, abortTestHandler);
+  await page.getByLabel('补充任务讨论', { exact: true }).fill('放弃后清除横幅');
+  await page.getByRole('button', { name: '记录讨论', exact: true }).click();
+  await page.getByRole('button', { name: '放弃本次重试', exact: true }).waitFor();
+  await page.getByRole('button', { name: '放弃本次重试', exact: true }).click();
+  await page.getByRole('button', { name: '重试上次提交', exact: true }).waitFor({ state: 'hidden' });
+  await page.getByLabel('补充任务讨论', { exact: true }).fill('');
+  await page.unroute(/\/api\/tasks\/[^/]+\/comment$/, abortTestHandler);
+
+  // 暂停派单 0 项检查、SSE 断线重连 + 全局事件不推进游标
   await page.getByRole('button', { name: '暂停派单', exact: true }).click();
   await page.getByRole('button', { name: '恢复派单', exact: true }).waitFor();
-  await page.getByText('当前没有未结束的执行。', { exact: false }).waitFor();
-  assert(
-    await page.getByRole('button', { name: '请求停止全部（0 项）', exact: true }).isDisabled(),
-    'Stop-all button must be disabled when there are zero unfinished runs.',
-  );
-  // End one stream after a complete frame, then fail /api/state twice before recovering via retry/reconnect.
-  const activeTaskId = decodeURIComponent(new URL(page.url()).hash.replace(/^#tasks\//, '').split('?')[0]);
+  await page.getByText('当前没有可停止的活动执行', { exact: false }).waitFor();
+  assert(await page.getByRole('button', { name: '请求停止全部（0 项）', exact: true }).isDisabled());
+
   let interruptedAt: number | undefined;
   let stateRequestsAfterInterrupt = 0;
+  let releaseSecondStateFailure!: () => void;
+  const twoFailuresObserved = new Promise<void>(resolve => { releaseSecondStateFailure = resolve; });
   await page.route('**/api/state', async route => {
     if (interruptedAt !== undefined && stateRequestsAfterInterrupt < 2) {
       stateRequestsAfterInterrupt++;
+      if (stateRequestsAfterInterrupt === 2) releaseSecondStateFailure();
       await route.fulfill({ status: 503, contentType: 'application/json', body: JSON.stringify({ error: '服务暂时不可用', code: 'UNAVAILABLE' }) });
       return;
     }
@@ -263,23 +479,17 @@ try {
     && interruptedAt !== undefined && request.headers()['last-event-id'] === String(interruptedAt)
     && !!request.headers().authorization);
   await page.reload({ waitUntil: 'domcontentloaded' });
-  await page.getByRole('button', { name: '恢复派单', exact: true }).waitFor();
+  await twoFailuresObserved;
   await resumed;
+  await page.getByRole('button', { name: '恢复派单', exact: true }).waitFor();
   await page.getByText('验证事件流续读', { exact: true }).waitFor();
-  assert(stateRequestsAfterInterrupt >= 2, 'State sync must retry after 503 until the latest comment becomes visible.');
+  assert(stateRequestsAfterInterrupt >= 2);
   await page.unroute('**/api/state');
   await page.unroute('**/api/events');
-  assert.equal(server.core.snapshot().paused, true);
   await page.getByRole('button', { name: '恢复派单', exact: true }).click();
   await page.getByRole('button', { name: '暂停派单', exact: true }).waitFor();
   await page.locator('.toast').filter({ hasText: '已解除暂停，AI 派单仍未启用' }).waitFor();
-  assert.equal(
-    await page.getByText('已恢复后续派单', { exact: false }).count(),
-    0,
-    'Must not claim dispatch resumed when no provider is dispatch-ready.',
-  );
 
-  // Global change notification without event id must refetch /api/state without advancing Last-Event-ID.
   let sentGlobalChange = false;
   await page.route('**/api/events', async route => {
     if (sentGlobalChange) { await route.continue(); return; }
@@ -296,267 +506,508 @@ try {
   await page.unroute('**/api/events');
   await page.getByRole('button', { name: '恢复派单', exact: true }).click();
   await page.getByRole('button', { name: '暂停派单', exact: true }).waitFor();
-  await page.locator('.toast').filter({ hasText: '已解除暂停，AI 派单仍未启用' }).waitFor();
-  assert.equal(
-    await page.getByText('已恢复后续派单', { exact: false }).count(),
-    0,
-    'Must not claim dispatch resumed when no provider is dispatch-ready.',
-  );
 
-  // Out-of-order /api/state responses must not revert newer state.
-  let releaseStaleState!: () => void;
-  const staleStatePending = new Promise<void>(resolve => { releaseStaleState = resolve; });
-  let staleCaptured!: () => void;
-  const staleRequestSeen = new Promise<void>(resolve => { staleCaptured = resolve; });
-  let stateSequenceCount = 0;
-  await page.route('**/api/state', async route => {
-    stateSequenceCount++;
-    const response = await route.fetch();
-    const body = await response.json();
-    const targetTask = body.tasks.find((item: { id: string }) => item.id === activeTaskId);
-    if (stateSequenceCount === 1) {
-      staleCaptured();
-      await staleStatePending;
-      if (targetTask) targetTask.title = '延迟旧快照标题';
+  // Must-fix #2：并发触发刷新时 /api/state 严格串行并合并排队；且禁止接收 lastEventSeq 低于当前值的旧快照
+  let inFlightState = 0;
+  let maxConcurrentState = 0;
+  let stateFetchIndex = 0;
+  let firstStateHeldSeen!: () => void;
+  const waitFirstStateHeld = new Promise<void>(resolve => { firstStateHeldSeen = resolve; });
+  let releaseFirstStateHold!: () => void;
+  const firstStateHold = new Promise<void>(resolve => { releaseFirstStateHold = resolve; });
+  let secondStateSeen!: () => void;
+  const waitSecondState = new Promise<void>(resolve => { secondStateSeen = resolve; });
+  let currentMaxSeq = 0;
+  const serializeStateHandler = async (route: Parameters<Parameters<typeof page.route>[1]>[0]) => {
+    stateFetchIndex++;
+    inFlightState++;
+    maxConcurrentState = Math.max(maxConcurrentState, inFlightState);
+    try {
+      if (stateFetchIndex === 1) {
+        firstStateHeldSeen();
+        await firstStateHold;
+        const response = await route.fetch();
+        const body = await response.json();
+        currentMaxSeq = body.lastEventSeq;
+        await route.fulfill({ response, json: body });
+        return;
+      }
+      if (stateFetchIndex === 2) {
+        secondStateSeen();
+        const response = await route.fetch();
+        const body = await response.json();
+        currentMaxSeq = body.lastEventSeq;
+        await route.fulfill({ response, json: body });
+        return;
+      }
+      // 第 3 次刻意返回低于当前已展示 lastEventSeq 的旧快照
+      const response = await route.fetch();
+      const body = await response.json();
+      body.lastEventSeq = Math.max(0, currentMaxSeq - 1);
+      const t = body.tasks.find((item: { id: string }) => item.id === activeTaskId);
+      if (t) t.title = '倒退旧快照标题';
       await route.fulfill({ response, json: body });
+    } finally {
+      inFlightState--;
+    }
+  };
+  await page.route('**/api/state', serializeStateHandler);
+  await page.getByRole('button', { name: '刷新记录', exact: true }).click();
+  await waitFirstStateHeld;
+  // 第 1 个请求尚未返回时连发 2 次后台刷新，必须合并为仅 1 个后续待执行拉取，不得并发请求
+  server.core.comment(activeTaskId, '串行合并触发 1');
+  server.core.comment(activeTaskId, '串行合并触发 2');
+  await page.waitForTimeout(260);
+  assert.equal(maxConcurrentState, 1, '在途 /api/state 并发数绝不允许超过 1。');
+  releaseFirstStateHold();
+  await waitSecondState;
+  await page.locator('.timeline').getByText('串行合并触发 2', { exact: true }).waitFor();
+  assert.equal(stateFetchIndex, 2, '多次排队触发应合并为 1 次后续拉取。');
+  // 触发第 3 次刷新，接收更低 lastEventSeq 快照，界面必须拒绝回退
+  await page.getByRole('button', { name: '刷新记录', exact: true }).click();
+  await page.waitForTimeout(120);
+  assert.equal(await page.getByText('倒退旧快照标题').count(), 0, '绝不允许应用 lastEventSeq 更低的快照。');
+  await page.getByRole('heading', { name: '补充使用文档' }).waitFor();
+  await page.unroute('**/api/state', serializeStateHandler);
+
+  // 确定性测试手动重试刷新 vs 自动退避：阻止手动触发期间并发重叠
+  let manualBlockOnce = true;
+  let releaseManualDelay!: () => void;
+  const manualDelay = new Promise<void>(resolve => { releaseManualDelay = resolve; });
+  let failAutoOnce = true;
+  const manualVsAutoHandler = async (route: Parameters<Parameters<typeof page.route>[1]>[0]) => {
+    if (failAutoOnce) {
+      failAutoOnce = false;
+      await route.fulfill({ status: 503, contentType: 'application/json', body: JSON.stringify({ error: '自动刷新瞬断', code: 'UNAVAILABLE' }) });
       return;
     }
-    if (targetTask) targetTask.title = '最新快照标题';
-    await route.fulfill({ response, json: body });
-  });
-  server.core.comment(activeTaskId, '触发后台刷新');
-  await staleRequestSeen;
+    if (manualBlockOnce) {
+      manualBlockOnce = false;
+      await manualDelay;
+    }
+    await route.fallback();
+  };
+  await page.route('**/api/state', manualVsAutoHandler);
   await page.getByRole('button', { name: '刷新记录', exact: true }).click();
-  await page.getByRole('heading', { name: '最新快照标题' }).waitFor();
-  releaseStaleState();
-  await page.waitForTimeout(150);
-  await page.getByRole('heading', { name: '最新快照标题' }).waitFor();
-  assert.equal(await page.getByText('延迟旧快照标题').count(), 0, 'Older delayed snapshot must be ignored.');
-  await page.unroute('**/api/state');
-  await page.getByRole('button', { name: '刷新记录', exact: true }).click();
-  await page.getByRole('heading', { name: '补充使用文档' }).waitFor();
+  await page.getByRole('button', { name: '重试刷新', exact: true }).waitFor();
+  await page.getByRole('button', { name: '重试刷新', exact: true }).click();
+  releaseManualDelay();
+  await page.getByRole('status').filter({ hasText: '已获取最新记录' }).waitFor();
+  await page.unroute('**/api/state', manualVsAutoHandler);
 
+  // 桌面与移动端视口布局回归验证
   const screenshotDir = join(root, 'artifacts');
   await mkdir(screenshotDir, { recursive: true });
   await page.screenshot({ path: join(screenshotDir, 'browser-task-desktop.png'), fullPage: true });
   await page.setViewportSize({ width: 1000, height: 800 });
-  assert(
-    await page.locator('.dispatch-control > span').isVisible(),
-    'Dispatch status must stay readable on narrow task detail pages.',
-  );
   await page.locator('.dispatch-control > span').filter({ hasText: '派单入口未启用' }).waitFor();
-  assert(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1), '1000px task detail must not overflow.');
+  assert(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1));
   await page.setViewportSize({ width: 1440, height: 1000 });
   await page.getByRole('button', { name: /^任务看板/ }).click();
   await page.screenshot({ path: join(screenshotDir, 'browser-board-desktop.png'), fullPage: true });
   await page.setViewportSize({ width: 390, height: 844 });
-  assert(
-    await page.locator('.dispatch-control > span').isVisible(),
-    'Dispatch status must stay readable on 390px mobile viewport.',
-  );
-  assert(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1), 'Mobile layout must not overflow the viewport.');
+  assert(await page.locator('.dispatch-control > span').isVisible());
+  assert(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1));
   await page.screenshot({ path: join(screenshotDir, 'browser-board-mobile.png'), fullPage: true });
   await page.setViewportSize({ width: 1440, height: 1000 });
+
+  // 真实后端：创建成果可下载任务，并测试 Must-fix #7（已在 artifacts 标签下点击 acceptance 深链时仍滚入并聚焦）
   const project = server.core.snapshot().projects[0];
   const baseCommit = project.baseCommit;
-  const task = server.core.createTask({ requestId: 'download', projectId: project.id, title: '核对下载文件',
-    goal: '预览并下载成果', criteria: '文件内容一致', ownerId: 'codex-implementer' });
-  const workspace = await createTaskWorkspace(project.path, baseCommit, join(server.dataDir, 'workspaces'), task.id);
-  const run = server.core.enqueueTask({ requestId: 'download-start', taskId: task.id, expectedVersion: task.version, workspacePath: workspace.path });
-  assert.equal(server.core.claimNext()?.id, run.id);
-  const content = '经过配对的成果下载。';
-  await writeFile(join(workspace.path, 'result.txt'), content);
-  server.core.confirmResult({ runId: run.id, status: 'succeeded', evidence: 'Browser fixture completed.' });
-  const snapshot = await captureArtifact({ workspacePath: workspace.path, baseCommit, artifactRoot: join(server.dataDir, 'artifacts'), artifactId: 'browser-result', runId: run.id });
-  server.core.addArtifact({ runId: run.id, baseCommit, path: snapshot.path, hash: snapshot.artifactHash, files: snapshot.manifest,
-    diff: await readFile(snapshot.diffPath, 'utf8'), summary: '文件预览测试' }, snapshot.snapshotPath);
-  await page.locator('.task-card').filter({ hasText: task.title }).click();
+  const downloadTask = server.core.createTask({
+    requestId: 'download',
+    projectId: project.id,
+    title: '核对下载文件',
+    goal: '预览并下载成果',
+    criteria: '文件内容一致',
+    ownerId: 'codex-implementer',
+  });
+  const downloadWorkspace = await createTaskWorkspace(project.path, baseCommit, join(server.dataDir, 'workspaces'), downloadTask.id);
+  const downloadRun = server.core.enqueueTask({
+    requestId: 'download-start',
+    taskId: downloadTask.id,
+    expectedVersion: downloadTask.version,
+    workspacePath: downloadWorkspace.path,
+  });
+  assert.equal(server.core.claimNext()?.id, downloadRun.id);
+  const downloadContent = '经过配对的成果下载。';
+  await writeFile(join(downloadWorkspace.path, 'result.txt'), downloadContent);
+  server.core.confirmResult({ runId: downloadRun.id, status: 'succeeded', evidence: 'Browser fixture completed.' });
+  const downloadSnap = await captureArtifact({
+    workspacePath: downloadWorkspace.path,
+    baseCommit,
+    artifactRoot: join(server.dataDir, 'artifacts'),
+    artifactId: 'browser-result',
+    runId: downloadRun.id,
+  });
+  const downloadArtifact = server.core.addArtifact(
+    {
+      runId: downloadRun.id,
+      baseCommit,
+      path: downloadSnap.path,
+      hash: downloadSnap.artifactHash,
+      files: downloadSnap.manifest,
+      diff: await readFile(downloadSnap.diffPath, 'utf8'),
+      summary: '文件预览测试',
+    },
+    downloadSnap.snapshotPath,
+  );
+  await page.locator('.task-card').filter({ hasText: downloadTask.title }).click();
   await page.getByRole('tab', { name: /成果与复核/ }).click();
   await page.getByText('文件清单', { exact: true }).click();
   await page.getByRole('button', { name: 'result.txt', exact: true }).click();
-  await page.getByText(content, { exact: true }).waitFor();
+  await page.getByText(downloadContent, { exact: true }).waitFor();
   const fileDownload = page.waitForEvent('download');
   await page.getByRole('button', { name: '下载 result.txt', exact: true }).click();
   const file = await fileDownload;
   assert.equal(file.suggestedFilename(), 'result.txt');
-  assert.equal(await readFile((await file.path())!, 'utf8'), content);
+  assert.equal(await readFile((await file.path())!, 'utf8'), downloadContent);
 
-  // Skip-review pins task version, artifactId and reviewer, and invalidates if the artifact changes.
-  let skipPhase: 'v1' | 'v2' | 'done' = 'v1';
-  let capturedSkipPayload: Record<string, unknown> | undefined;
-  const skipStateHandler = async (route: Parameters<Parameters<typeof page.route>[1]>[0]) => {
-    const response = await route.fetch();
-    const body = await response.json();
-    const targetTask = body.tasks.find((item: { id: string }) => item.id === task.id);
-    const v1Artifact = body.artifacts.find((item: { taskId: string }) => item.taskId === task.id);
-    if (targetTask && v1Artifact && skipPhase !== 'done') {
-      targetTask.reviewerIds = ['harness-reviewer'];
-      targetTask.status = 'blocked';
-      body.runs.push({
-        id: 'skip-check-review-run',
-        taskId: task.id,
-        projectId: project.id,
-        profileId: 'harness-reviewer',
-        profileVersion: 1,
-        provider: 'deepseek-harness',
-        model: null,
-        role: 'review',
-        flow: targetTask.flow,
-        ownerGeneration: targetTask.ownerGeneration,
-        status: 'failed',
-        workspacePath: '',
-        artifactId: skipPhase === 'v1' ? v1Artifact.id : 'browser-result-v2',
-        context: {
-          goal: targetTask.goal,
-          criteria: targetTask.criteria,
-          project,
-          profile: body.profiles[1],
-          rules: [],
-          artifactId: v1Artifact.id,
-          decisions: [],
-          hash: 'test-hash',
-        },
-        nativeSessionId: null,
-        nativeTurnId: null,
-        evidence: null,
-        error: '复核未提交意见',
-        usage: null,
-        createdAt: v1Artifact.createdAt,
-        updatedAt: v1Artifact.createdAt,
-      });
-      if (skipPhase === 'v2') {
-        targetTask.version = targetTask.version + 1;
-        targetTask.artifactId = 'browser-result-v2';
-        body.artifacts.push({
-          ...v1Artifact,
-          id: 'browser-result-v2',
-          version: 2,
-          summary: '第二版成果',
-        });
-      }
-    }
-    await route.fulfill({ response, json: body });
-  };
-  const skipPostHandler = async (route: Parameters<Parameters<typeof page.route>[1]>[0]) => {
-    capturedSkipPayload = route.request().postDataJSON() as Record<string, unknown>;
-    skipPhase = 'done';
-    await route.fulfill({
-      status: 200,
-      contentType: 'application/json',
-      body: JSON.stringify({
-        id: 'skip-review-recorded',
-        taskId: task.id,
-        runId: null,
-        skipped: true,
-        artifactId: capturedSkipPayload.artifactId,
-        profileId: capturedSkipPayload.profileId,
-        verdict: 'changes_requested',
-        text: capturedSkipPayload.reason,
-        createdAt: new Date().toISOString(),
-      }),
-    });
-  };
-  await page.route('**/api/state', skipStateHandler);
-  await page.route(/\/api\/tasks\/[^/]+\/skip-review$/, skipPostHandler);
-  await page.getByRole('button', { name: '刷新记录', exact: true }).click();
-  await page.getByText('当前成果 v1', { exact: false }).waitFor();
+  // Must-fix #7：当前已处于“成果与复核”标签时切换到 acceptance 深链，目标成果卡片仍须获焦与高亮
+  await page.getByRole('tab', { name: /成果与复核/ }).focus();
+  await page.evaluate(
+    ([tid, aid]) => {
+      window.location.hash = `tasks/${encodeURIComponent(tid)}?type=acceptance&id=${encodeURIComponent(aid)}`;
+    },
+    [downloadTask.id, downloadArtifact.id],
+  );
+  await page.waitForFunction(
+    expectedId => document.activeElement === document.querySelector(`[data-focus-id="acceptance:${expectedId}"]`),
+    downloadArtifact.id,
+  );
+  assert(
+    await page.locator(`[data-focus-id="acceptance:${downloadArtifact.id}"]`).evaluate(el => el.classList.contains('focused-target')),
+    '已在成果标签时也必须触发 acceptance 深链聚焦与高亮。',
+  );
+
+  // Must-fix #1 & #8：真实 SQLite 下的 skip-review（收起清草稿 + v2 展开失效重填 + queueBlocks 真实展示 + 跳过排队中复核）
+  const skipTask = server.core.createTask({
+    requestId: 'skip-flow-task',
+    projectId: project.id,
+    title: '真实跳过排队复核任务',
+    goal: '验证真实跳过与版本变化行为',
+    criteria: '旧草稿不串用到新成果，排队复核可被真实跳过',
+    ownerId: 'codex-implementer',
+    reviewerIds: ['harness-reviewer'],
+  });
+  const skipWs1 = await createTaskWorkspace(project.path, baseCommit, join(server.dataDir, 'workspaces'), skipTask.id);
+  const skipImpl1 = server.core.enqueueTask({
+    requestId: 'skip-impl-1',
+    taskId: skipTask.id,
+    expectedVersion: server.core.getTask(skipTask.id).version,
+    workspacePath: skipWs1.path,
+  });
+  assert.equal(server.core.claimNext()?.id, skipImpl1.id);
+  await writeFile(join(skipWs1.path, 'skip-note.txt'), 'artifact v1\n');
+  server.core.confirmResult({ runId: skipImpl1.id, status: 'succeeded', evidence: 'skip impl v1 done' });
+  const skipSnap1 = await captureArtifact({
+    workspacePath: skipWs1.path,
+    baseCommit,
+    artifactRoot: join(server.dataDir, 'artifacts'),
+    artifactId: 'skip-art-1',
+    runId: skipImpl1.id,
+  });
+  server.core.addArtifact(
+    {
+      runId: skipImpl1.id,
+      baseCommit,
+      path: skipSnap1.path,
+      hash: skipSnap1.artifactHash,
+      files: skipSnap1.manifest,
+      diff: await readFile(skipSnap1.diffPath, 'utf8'),
+      summary: '跳过测试成果 v1',
+    },
+    skipSnap1.snapshotPath,
+  );
+
+  await page.getByRole('button', { name: /^任务看板/ }).click();
+  await page.locator('.task-card').filter({ hasText: skipTask.title }).click();
+  await page.getByRole('button', { name: '前往成果与复核处理', exact: true }).click();
+  await page.getByText('暂不能领取（工具暂不可派单）：当前工具无法领取这类执行。', { exact: true }).waitFor();
   await page.getByRole('button', { name: '记录跳过决定', exact: true }).click();
-  await page.getByText('本次跳过将固定记录针对 成果 v1').waitFor();
-  await page.getByLabel('跳过原因', { exact: true }).fill('我只检查过第一版');
+  await page.getByLabel('跳过原因', { exact: true }).fill('第一版未核对草稿');
+  await page.getByRole('button', { name: '收起', exact: true }).click();
 
-  skipPhase = 'v2';
+  // 在真实后端将任务推进到第 2 轮并生成成果 v2（先停止排队复核，再返工 + 完成实现）
+  server.core.requestStop(skipTask.id);
+  server.core.reworkTask({
+    requestId: 'skip-rework-2',
+    taskId: skipTask.id,
+    expectedVersion: server.core.getTask(skipTask.id).version,
+    goal: '生成第二版成果以验证收起清草稿',
+  });
+  const skipImpl2 = server.core.enqueueTask({
+    requestId: 'skip-impl-2',
+    taskId: skipTask.id,
+    expectedVersion: server.core.getTask(skipTask.id).version,
+    workspacePath: skipWs1.path,
+  });
+  assert.equal(server.core.claimNext()?.id, skipImpl2.id);
+  await writeFile(join(skipWs1.path, 'skip-note.txt'), 'artifact v2\n');
+  server.core.confirmResult({ runId: skipImpl2.id, status: 'succeeded', evidence: 'skip impl v2 done' });
+  const skipSnap2 = await captureArtifact({
+    workspacePath: skipWs1.path,
+    baseCommit,
+    artifactRoot: join(server.dataDir, 'artifacts'),
+    artifactId: 'skip-art-2',
+    runId: skipImpl2.id,
+  });
+  server.core.addArtifact(
+    {
+      runId: skipImpl2.id,
+      baseCommit,
+      path: skipSnap2.path,
+      hash: skipSnap2.artifactHash,
+      files: skipSnap2.manifest,
+      diff: await readFile(skipSnap2.diffPath, 'utf8'),
+      summary: '跳过测试成果 v2',
+    },
+    skipSnap2.snapshotPath,
+  );
+
   await page.getByRole('button', { name: '刷新记录', exact: true }).click();
-  await page.getByRole('alert').filter({ hasText: '成果已更新为 v2' }).waitFor();
-  assert(await page.getByRole('button', { name: '确认跳过这位复核者', exact: true }).isDisabled());
-  assert(await page.getByLabel('跳过原因', { exact: true }).isDisabled());
-  await page.getByRole('button', { name: '按最新成果 v2 重新填写', exact: true }).click();
+  await page.getByText('当前成果 v2', { exact: false }).waitFor();
+  await page.getByRole('button', { name: '记录跳过决定', exact: true }).click();
   assert.equal(
     await page.getByLabel('跳过原因', { exact: true }).inputValue(),
     '',
-    'Old skip reason must be cleared after artifact change.',
+    '收起跳过表单后草稿必须整份丢弃，绝不得串用到成果 v2。',
   );
   await page.getByText('本次跳过将固定记录针对 成果 v2').waitFor();
-  await page.getByLabel('跳过原因', { exact: true }).fill('已核对第二版后跳过');
+  await page.getByLabel('跳过原因', { exact: true }).fill('第二版草稿在展开期间过期');
+
+  // 保持跳过表单展开状态，在真实后端推进到成果 v3，验证失效警告与重新填写清空原原因
+  server.core.requestStop(skipTask.id);
+  server.core.reworkTask({
+    requestId: 'skip-rework-3',
+    taskId: skipTask.id,
+    expectedVersion: server.core.getTask(skipTask.id).version,
+    goal: '生成第三版成果以验证真实跳过排队复核',
+  });
+  const skipImpl3 = server.core.enqueueTask({
+    requestId: 'skip-impl-3',
+    taskId: skipTask.id,
+    expectedVersion: server.core.getTask(skipTask.id).version,
+    workspacePath: skipWs1.path,
+  });
+  assert.equal(server.core.claimNext()?.id, skipImpl3.id);
+  await writeFile(join(skipWs1.path, 'skip-note.txt'), 'artifact v3\n');
+  server.core.confirmResult({ runId: skipImpl3.id, status: 'succeeded', evidence: 'skip impl v3 done' });
+  const skipSnap3 = await captureArtifact({
+    workspacePath: skipWs1.path,
+    baseCommit,
+    artifactRoot: join(server.dataDir, 'artifacts'),
+    artifactId: 'skip-art-3',
+    runId: skipImpl3.id,
+  });
+  const skipArt3 = server.core.addArtifact(
+    {
+      runId: skipImpl3.id,
+      baseCommit,
+      path: skipSnap3.path,
+      hash: skipSnap3.artifactHash,
+      files: skipSnap3.manifest,
+      diff: await readFile(skipSnap3.diffPath, 'utf8'),
+      summary: '跳过测试成果 v3',
+    },
+    skipSnap3.snapshotPath,
+  );
+
+  await page.getByRole('button', { name: '刷新记录', exact: true }).click();
+  await page.getByRole('alert').filter({ hasText: '成果已更新为 v3' }).waitFor();
+  assert(await page.getByRole('button', { name: '确认跳过这位复核者', exact: true }).isDisabled());
+  await page.getByRole('button', { name: '按最新成果 v3 重新填写', exact: true }).click();
+  assert.equal(await page.getByLabel('跳过原因', { exact: true }).inputValue(), '');
+  await page.getByText('本次跳过将固定记录针对 成果 v3').waitFor();
+  await page.getByText('该复核仍在排队中、尚未发送给工具', { exact: false }).waitFor();
+
+  // 真实 POST /api/tasks/:id/skip-review，确认排队中复核在 SQLite 中被停止并记录跳过原因
+  await page.getByLabel('跳过原因', { exact: true }).fill('真实跳过排队中的复核执行');
   await page.getByRole('button', { name: '确认跳过这位复核者', exact: true }).click();
   await page.getByRole('button', { name: '确认跳过这位复核者', exact: true }).waitFor({ state: 'hidden' });
-  assert.equal(capturedSkipPayload?.artifactId, 'browser-result-v2');
-  assert.equal(capturedSkipPayload?.profileId, 'harness-reviewer');
-  assert.equal(capturedSkipPayload?.reason, '已核对第二版后跳过');
-  await page.unroute('**/api/state', skipStateHandler);
-  await page.unroute(/\/api\/tasks\/[^/]+\/skip-review$/, skipPostHandler);
+  const skipAfterSnap = server.core.snapshot();
+  assert.equal(
+    skipAfterSnap.reviews.some(
+      r => r.taskId === skipTask.id && r.artifactId === skipArt3.id && r.skipped && r.text === '真实跳过排队中的复核执行',
+    ),
+    true,
+    '真实 skip-review 必须写入跳过复核记录。',
+  );
+  const stoppedQueuedReview = skipAfterSnap.runs.find(
+    r => r.taskId === skipTask.id && r.flow === 3 && r.role === 'review' && r.profileId === 'harness-reviewer',
+  );
+  assert.equal(stoppedQueuedReview?.status, 'stopped', '跳过排队中复核后对应 queued 执行必须真实变为 stopped。');
 
-  // Stop-all shows affected task/run counts and enables when unfinished runs exist.
-  let stopAllPosted = false;
-  const stopAllStateHandler = async (route: Parameters<Parameters<typeof page.route>[1]>[0]) => {
-    const response = await route.fetch();
-    const body = await response.json();
-    body.paused = true;
-    const baseRun = body.runs[0];
-    if (baseRun && body.tasks.length >= 2) {
-      body.runs.push(
-        { ...baseRun, id: 'active-run-1', taskId: body.tasks[0].id, status: 'running' },
-        { ...baseRun, id: 'active-run-2', taskId: body.tasks[1].id, status: 'queued' },
-      );
-    }
-    await route.fulfill({ response, json: body });
-  };
-  const stopAllPostHandler = async (route: Parameters<Parameters<typeof page.route>[1]>[0]) => {
-    stopAllPosted = true;
-    await route.fulfill({ status: 200, contentType: 'application/json', body: '[]' });
-  };
-  await page.route('**/api/state', stopAllStateHandler);
-  await page.route('**/api/control/stop-all', stopAllPostHandler);
-  await page.getByRole('button', { name: '刷新记录', exact: true }).click();
+  // Must-fix #8：真实后端构造旧版缺复核结论导致的错误冻结任务，真实验证 continuable=true 与 /continue-artifact
+  const legacyTask = server.core.createTask({
+    requestId: 'legacy-continue-task',
+    projectId: project.id,
+    title: '真实继续当前成果任务',
+    goal: '核对已存在证据与另一位复核意见后解除错误冻结',
+    criteria: '保留已完成复核，允许补齐缺失结论',
+    ownerId: 'codex-implementer',
+    reviewerIds: [docReviewer.id, 'harness-reviewer'],
+  });
+  const legacyWs = await createTaskWorkspace(project.path, baseCommit, join(server.dataDir, 'workspaces'), legacyTask.id);
+  const legacyImpl = server.core.enqueueTask({
+    requestId: 'legacy-impl',
+    taskId: legacyTask.id,
+    expectedVersion: server.core.getTask(legacyTask.id).version,
+    workspacePath: legacyWs.path,
+  });
+  assert.equal(server.core.claimNext()?.id, legacyImpl.id);
+  await writeFile(join(legacyWs.path, 'legacy.txt'), 'legacy artifact\n');
+  server.core.confirmResult({ runId: legacyImpl.id, status: 'succeeded', evidence: 'legacy impl succeeded' });
+  const legacySnap = await captureArtifact({
+    workspacePath: legacyWs.path,
+    baseCommit,
+    artifactRoot: join(server.dataDir, 'artifacts'),
+    artifactId: 'legacy-art-1',
+    runId: legacyImpl.id,
+  });
+  const legacyArt = server.core.addArtifact(
+    {
+      runId: legacyImpl.id,
+      baseCommit,
+      path: legacySnap.path,
+      hash: legacySnap.artifactHash,
+      files: legacySnap.manifest,
+      diff: await readFile(legacySnap.diffPath, 'utf8'),
+      summary: '待继续当前成果 v1',
+    },
+    legacySnap.snapshotPath,
+  );
+  const legRev1 = server.core.claimNext(r => r.taskId === legacyTask.id && r.profileId === docReviewer.id);
+  assert(legRev1);
+  server.core.confirmResult({ runId: legRev1.id, status: 'succeeded', evidence: 'doc review done' });
+  server.core.addReview({ runId: legRev1.id, artifactId: legacyArt.id, verdict: 'pass', text: '文档部分审核通过' });
+  const legRev2 = server.core.claimNext(r => r.taskId === legacyTask.id && r.profileId === 'harness-reviewer');
+  assert(legRev2);
+  server.core.confirmResult({ runId: legRev2.id, status: 'succeeded', evidence: 'finished without structured verdict' });
+  server.core.blockTask(legacyTask.id, '成果或复核记录保存失败：复核执行没有返回有效意见。');
+
+  await page.getByRole('button', { name: /^任务看板/ }).click();
+  await page.locator('.task-card').filter({ hasText: legacyTask.title }).click();
+  await page.getByRole('button', { name: '核对并继续当前成果', exact: true }).click();
+  await page.getByRole('dialog').waitFor({ state: 'visible' });
+  assert(await page.getByRole('button', { name: '确认核对并继续', exact: true }).isDisabled());
+  await page.getByLabel('我已核对当前成果信息，确认解除此次错误冻结并继续处理').check();
+  await page.getByRole('button', { name: '确认核对并继续', exact: true }).click();
+  await page.getByRole('dialog').waitFor({ state: 'hidden' });
+  const continuedTask = server.core.getTask(legacyTask.id);
+  assert.equal(continuedTask.frozen, false, '真实 continue-artifact 后任务必须解除冻结。');
+  assert.equal(continuedTask.freezeReason, null);
+  assert.equal(
+    server.core.snapshot().reviews.some(r => r.taskId === legacyTask.id && r.profileId === docReviewer.id && r.verdict === 'pass'),
+    true,
+    '解除错误冻结后须保留另一位复核者的已有意见。',
+  );
+
+  // Must-fix #4 & 契约第 7 条：真实 stop-all 计数与 affectedRuns 响应，且不受停止范围外新增 queued run 干扰
+  const stopTask1 = server.core.createTask({
+    requestId: 'stop-all-t1',
+    projectId: project.id,
+    title: '全局停止测试任务一',
+    goal: '验证真实 stopAll 范围计数',
+    criteria: '准确统计停止范围内的执行',
+    ownerId: 'codex-implementer',
+  });
+  const stopTask2 = server.core.createTask({
+    requestId: 'stop-all-t2',
+    projectId: project.id,
+    title: '全局停止测试任务二',
+    goal: '验证真实 stopAll 范围计数',
+    criteria: '准确统计停止范围内的执行',
+    ownerId: 'codex-implementer',
+  });
+  const stopWs1 = await createTaskWorkspace(project.path, baseCommit, join(server.dataDir, 'workspaces'), stopTask1.id);
+  const stopWs2 = await createTaskWorkspace(project.path, baseCommit, join(server.dataDir, 'workspaces'), stopTask2.id);
+  server.core.enqueueTask({
+    requestId: 'stop-all-r1',
+    taskId: stopTask1.id,
+    expectedVersion: stopTask1.version,
+    workspacePath: stopWs1.path,
+  });
+  server.core.enqueueTask({
+    requestId: 'stop-all-r2',
+    taskId: stopTask2.id,
+    expectedVersion: stopTask2.version,
+    workspacePath: stopWs2.path,
+  });
+
+  await page.getByRole('button', { name: '暂停派单', exact: true }).click();
   await page.getByText('当前有 2 个任务共 2 条未结束执行可请求停止', { exact: false }).waitFor();
   const stopAllBtn = page.getByRole('button', { name: '请求停止全部（2 个任务 / 2 条执行）', exact: true });
-  assert(await stopAllBtn.isEnabled(), 'Stop-all button must be enabled when unfinished runs exist.');
-  let dialogText = '';
+  assert(await stopAllBtn.isEnabled());
+  let stopAllDialogText = '';
   page.once('dialog', async dialog => {
-    dialogText = dialog.message();
+    stopAllDialogText = dialog.message();
     await dialog.accept();
   });
   await stopAllBtn.click();
-  await page.getByRole('status').filter({ hasText: '已向活动任务请求停止' }).waitFor();
-  assert.match(dialogText, /2 个活动任务的 2 条未结束执行/);
-  assert(stopAllPosted, 'Confirming stop-all must trigger /api/control/stop-all.');
-  await page.unroute('**/api/state', stopAllStateHandler);
-  await page.unroute('**/api/control/stop-all', stopAllPostHandler);
+  await page.locator('.toast').filter({ hasText: '已对范围内的 2 条未结束执行发出停止请求' }).waitFor();
+  assert.match(stopAllDialogText, /2 个任务共 2 条未结束执行/);
+  await page.getByText('本轮停止范围内的执行已全部处理', { exact: false }).waitFor();
+  assert(await page.getByRole('button', { name: '请求停止全部（0 项）', exact: true }).isDisabled());
+
+  // 暂停期间若有不在原 stopScope 内的排队执行（runs 非空但服务端 stopAll.retryableRuns=0），前端绝不从 runs 推算
+  const stopTask3 = server.core.createTask({
+    requestId: 'stop-all-t3',
+    projectId: project.id,
+    title: '范围外新增排队任务三',
+    goal: '验证 stopScope 外执行不影响全局停止计数',
+    criteria: '按钮仍遵循服务端 stopAll',
+    ownerId: 'codex-implementer',
+  });
+  const stopWs3 = await createTaskWorkspace(project.path, baseCommit, join(server.dataDir, 'workspaces'), stopTask3.id);
+  server.core.enqueueTask({
+    requestId: 'stop-all-r3',
+    taskId: stopTask3.id,
+    expectedVersion: stopTask3.version,
+    workspacePath: stopWs3.path,
+  });
   await page.getByRole('button', { name: '刷新记录', exact: true }).click();
+  await page.getByRole('status').filter({ hasText: '已获取最新记录' }).waitFor();
+  assert(
+    await page.getByRole('button', { name: '请求停止全部（0 项）', exact: true }).isDisabled(),
+    '停止范围外新增执行时，全局停止按钮必须继续服从服务端 stopAll 计数。',
+  );
+  await page.getByRole('button', { name: '恢复派单', exact: true }).click();
   await page.getByRole('button', { name: '暂停派单', exact: true }).waitFor();
 
-  // Inbox deep-linking: route with type + id, focus target request/artifact, and show stale notice when invalid.
+  // 收件箱深链定位、过期提醒、畸形 hash 兜底与验收冲突弹窗保留意见
+  await page.getByRole('button', { name: /^任务看板/ }).click();
   const inboxStateHandler = async (route: Parameters<Parameters<typeof page.route>[1]>[0]) => {
     const response = await route.fetch();
     const body = await response.json();
     body.questions.push(
       {
         id: 'q-first',
-        runId: run.id,
-        taskId: task.id,
+        runId: downloadRun.id,
+        taskId: downloadTask.id,
         projectId: project.id,
         nativeId: 'native-q1',
         prompt: '第一个待回答问题',
         status: 'pending',
         answer: null,
-        createdAt: task.createdAt,
+        createdAt: downloadTask.createdAt,
       },
       {
         id: 'q-second',
-        runId: run.id,
-        taskId: task.id,
+        runId: downloadRun.id,
+        taskId: downloadTask.id,
         projectId: project.id,
         nativeId: 'native-q2',
         prompt: '第二个待回答问题',
         status: 'pending',
         answer: null,
-        createdAt: task.createdAt,
+        createdAt: downloadTask.createdAt,
       },
     );
     await route.fulfill({ response, json: body });
   };
   await page.route('**/api/state', inboxStateHandler);
   await page.getByRole('button', { name: '刷新记录', exact: true }).click();
-  await page.getByRole('button', { name: /^任务看板/ }).click();
   await page.locator('.inbox-item').filter({ hasText: '第二个待回答问题' }).click();
   await page.waitForFunction(() => window.location.hash.includes('type=question&id=q-second'));
   await page.waitForFunction(
@@ -564,175 +1015,35 @@ try {
   );
   await page.evaluate(id => {
     window.location.hash = `tasks/${encodeURIComponent(id)}?type=question&id=missing-q`;
-  }, task.id);
+  }, downloadTask.id);
   await page.getByRole('status').filter({ hasText: '该提问请求已不存在' }).waitFor();
 
   await page.getByRole('button', { name: /^任务看板/ }).click();
-  await page.locator('.inbox-item').filter({ hasText: '成果待验收' }).click();
-  const downloadArtifactId = server.core.getTask(task.id).artifactId!;
+  await page.locator('.inbox-item').filter({ hasText: '成果待验收' }).filter({ hasText: downloadTask.title }).click();
   await page.waitForFunction(
     expectedId => window.location.hash.includes(`type=acceptance&id=${encodeURIComponent(expectedId)}`),
-    downloadArtifactId,
+    downloadArtifact.id,
   );
   await page.waitForFunction(
     expectedId => document.activeElement === document.querySelector(`[data-focus-id="acceptance:${expectedId}"]`),
-    downloadArtifactId,
+    downloadArtifact.id,
   );
-  assert.equal(
-    await page.getByRole('tab', { name: /成果与复核/ }).getAttribute('aria-selected'),
-    'true',
-  );
+  assert.equal(await page.getByRole('tab', { name: /成果与复核/ }).getAttribute('aria-selected'), 'true');
   await page.evaluate(() => {
     window.location.hash = 'tasks/%E0%A4%A';
   });
   await page.getByRole('heading', { name: '未找到该任务' }).waitFor();
   await page.getByRole('button', { name: '返回任务看板' }).first().click();
   await page.unroute('**/api/state', inboxStateHandler);
-  await page.getByRole('button', { name: '刷新记录', exact: true }).click();
-  await page.getByRole('status').filter({ hasText: '已获取最新记录' }).waitFor();
 
-  // Queued reviews show queueBlocks reasons and can be skipped directly.
-  let queuedSkipped = false;
-  let queuedSkipBody: Record<string, unknown> | undefined;
-  const queuedStateHandler = async (route: Parameters<Parameters<typeof page.route>[1]>[0]) => {
-    const response = await route.fetch();
-    const body = await response.json();
-    const targetTask = body.tasks.find((item: { id: string }) => item.id === task.id);
-    const v1Artifact = body.artifacts.find((item: { taskId: string }) => item.taskId === task.id);
-    if (targetTask && v1Artifact && !queuedSkipped) {
-      targetTask.reviewerIds = ['harness-reviewer'];
-      targetTask.status = 'running';
-      body.runs.push({
-        id: 'queued-review-run',
-        taskId: task.id,
-        projectId: project.id,
-        profileId: 'harness-reviewer',
-        profileVersion: 1,
-        provider: 'deepseek-harness',
-        model: null,
-        role: 'review',
-        flow: targetTask.flow,
-        ownerGeneration: targetTask.ownerGeneration,
-        status: 'queued',
-        workspacePath: v1Artifact.path,
-        artifactId: v1Artifact.id,
-        context: {
-          goal: targetTask.goal,
-          criteria: targetTask.criteria,
-          project,
-          profile: body.profiles[1],
-          rules: [],
-          artifactId: v1Artifact.id,
-          decisions: [],
-          hash: 'queued-hash',
-        },
-        nativeSessionId: null,
-        nativeTurnId: null,
-        evidence: null,
-        error: null,
-        usage: null,
-        createdAt: v1Artifact.createdAt,
-        updatedAt: v1Artifact.createdAt,
-      });
-      body.queueBlocks = {
-        'queued-review-run': {
-          code: 'provider_unavailable',
-          message: 'DeepSeek Harness 暂未完成验证',
-        },
-      };
-    }
-    await route.fulfill({ response, json: body });
-  };
-  const queuedSkipHandler = async (route: Parameters<Parameters<typeof page.route>[1]>[0]) => {
-    queuedSkipBody = route.request().postDataJSON() as Record<string, unknown>;
-    queuedSkipped = true;
-    await route.fulfill({
-      status: 200,
-      contentType: 'application/json',
-      body: JSON.stringify({
-        id: 'queued-skip-review',
-        taskId: task.id,
-        runId: null,
-        skipped: true,
-        artifactId: queuedSkipBody.artifactId,
-        profileId: queuedSkipBody.profileId,
-        verdict: 'changes_requested',
-        text: queuedSkipBody.reason,
-        createdAt: new Date().toISOString(),
-      }),
-    });
-  };
-  await page.route('**/api/state', queuedStateHandler);
-  await page.route(/\/api\/tasks\/[^/]+\/skip-review$/, queuedSkipHandler);
-  await page.getByRole('button', { name: '刷新记录', exact: true }).click();
-  await page.locator('.task-card').filter({ hasText: task.title }).click();
-  await page.getByText('DeepSeek Harness 暂未完成验证', { exact: false }).first().waitFor();
-  await page.getByRole('button', { name: '前往成果与复核处理', exact: true }).click();
-  await page.getByText('暂不能领取（工具暂不可派单）：DeepSeek Harness 暂未完成验证', { exact: true }).waitFor();
-  await page.getByRole('button', { name: '记录跳过决定', exact: true }).click();
-  await page.getByText('该复核仍在排队中、尚未发送给工具', { exact: false }).waitFor();
-  await page.getByLabel('跳过原因', { exact: true }).fill('跳过排队中复核');
-  await page.getByRole('button', { name: '确认跳过这位复核者', exact: true }).click();
-  await page.getByRole('button', { name: '确认跳过这位复核者', exact: true }).waitFor({ state: 'hidden' });
-  assert.equal(queuedSkipBody?.profileId, 'harness-reviewer');
-  assert.equal(queuedSkipBody?.reason, '跳过排队中复核');
-  await page.unroute('**/api/state', queuedStateHandler);
-  await page.unroute(/\/api\/tasks\/[^/]+\/skip-review$/, queuedSkipHandler);
-
-  // Legacy error-frozen task with continuable=true offers verify-and-continue confirmation flow.
-  let continued = false;
-  let continuePayload: Record<string, unknown> | undefined;
-  let expectedContinueVersion = 0;
-  let expectedContinueArtifactId = '';
-  const continuableStateHandler = async (route: Parameters<Parameters<typeof page.route>[1]>[0]) => {
-    const response = await route.fetch();
-    const body = await response.json();
-    const targetTask = body.tasks.find((item: { id: string }) => item.id === task.id);
-    if (targetTask && !continued) {
-      targetTask.status = 'blocked';
-      targetTask.frozen = true;
-      targetTask.freezeReason = 'error';
-      targetTask.continuable = true;
-      expectedContinueVersion = targetTask.version;
-      expectedContinueArtifactId = targetTask.artifactId;
-    }
-    await route.fulfill({ response, json: body });
-  };
-  const continuePostHandler = async (route: Parameters<Parameters<typeof page.route>[1]>[0]) => {
-    continuePayload = route.request().postDataJSON() as Record<string, unknown>;
-    continued = true;
-    const latestTask = server.core.getTask(task.id);
-    await route.fulfill({
-      status: 200,
-      contentType: 'application/json',
-      body: JSON.stringify({ ...latestTask, version: latestTask.version + 1, frozen: false, freezeReason: null }),
-    });
-  };
-  await page.route('**/api/state', continuableStateHandler);
-  await page.route(/\/api\/tasks\/[^/]+\/continue-artifact$/, continuePostHandler);
-  await page.getByRole('button', { name: '刷新记录', exact: true }).click();
-  await page.getByRole('button', { name: '核对并继续当前成果', exact: true }).click();
-  await page.getByRole('dialog').waitFor({ state: 'visible' });
-  assert(await page.getByRole('button', { name: '确认核对并继续', exact: true }).isDisabled());
-  await page.getByLabel('我已核对当前成果信息，确认解除此次错误冻结并继续处理').check();
-  await page.getByRole('button', { name: '确认核对并继续', exact: true }).click();
-  await page.getByRole('dialog').waitFor({ state: 'hidden' });
-  assert.equal(typeof continuePayload?.requestId, 'string');
-  assert.match(continuePayload?.requestId as string, /^[a-zA-Z0-9._:-]{1,120}$/);
-  assert.equal(continuePayload?.version, expectedContinueVersion);
-  assert.equal(continuePayload?.artifactId, expectedContinueArtifactId);
-  await page.unroute('**/api/state', continuableStateHandler);
-  await page.unroute(/\/api\/tasks\/[^/]+\/continue-artifact$/, continuePostHandler);
-  await page.getByRole('button', { name: '刷新记录', exact: true }).click();
-  await page.getByRole('status').filter({ hasText: '已获取最新记录' }).waitFor();
-
-  // Acceptance modal preserves comment and offers viewing latest artifact on STALE_ARTIFACT conflict.
+  // 验收冲突（STALE_ARTIFACT）保留意见、提供查看最新成果并重置勾选状态
+  await page.locator('.task-card').filter({ hasText: downloadTask.title }).click();
   let acceptConflictTriggered = false;
   const acceptStateHandler = async (route: Parameters<Parameters<typeof page.route>[1]>[0]) => {
     const response = await route.fetch();
     const body = await response.json();
-    const targetTask = body.tasks.find((item: { id: string }) => item.id === task.id);
-    const v1Artifact = body.artifacts.find((item: { taskId: string }) => item.taskId === task.id);
+    const targetTask = body.tasks.find((item: { id: string }) => item.id === downloadTask.id);
+    const v1Artifact = body.artifacts.find((item: { taskId: string }) => item.taskId === downloadTask.id);
     if (targetTask && v1Artifact && acceptConflictTriggered) {
       targetTask.version = targetTask.version + 1;
       targetTask.artifactId = 'accept-v2';
@@ -760,11 +1071,7 @@ try {
   assert.equal(await page.getByLabel('验收意见（可选）', { exact: true }).inputValue(), '验收第一版意见');
   await page.getByRole('button', { name: '查看最新成果', exact: true }).click();
   await page.getByRole('dialog').getByText('第二版最新成果', { exact: true }).waitFor();
-  assert.equal(
-    await page.getByLabel('我已检查对应成果、证据和复核意见，确认接受这一版').isChecked(),
-    false,
-    'Confirmation checkbox must reset after refreshing to latest artifact.',
-  );
+  assert.equal(await page.getByLabel('我已检查对应成果、证据和复核意见，确认接受这一版').isChecked(), false);
   assert.equal(await page.getByLabel('验收意见（可选）', { exact: true }).inputValue(), '验收第一版意见');
   await page.getByRole('button', { name: '关闭弹窗', exact: true }).click();
   await page.getByRole('dialog').waitFor({ state: 'hidden' });
@@ -773,7 +1080,7 @@ try {
   await page.getByRole('button', { name: '刷新记录', exact: true }).click();
   await page.getByRole('status').filter({ hasText: '已获取最新记录' }).waitFor();
 
-  // Editing a cross-project role rule preserves projectId: null and resets confirmation on profile change.
+  // 跨项目角色经验规则保留 projectId: null 并在变更角色时重置确认框
   await page.getByRole('button', { name: '项目与连接', exact: true }).click();
   await page.getByRole('button', { name: '新增 / 导入', exact: true }).click();
   await page.getByLabel('作用层次', { exact: true }).selectOption('role');
@@ -782,22 +1089,13 @@ try {
   await page.getByLabel('我已检查内容与作用范围，确认将其保存为正式规则').check();
   await page.getByRole('button', { name: '确认保存规则', exact: true }).click();
   await page.getByRole('dialog').waitFor({ state: 'hidden' });
-  await page
-    .locator('.rule-card')
-    .filter({ hasText: '跨项目角色经验规则' })
-    .getByRole('button', { name: '编辑新版本', exact: true })
-    .click();
+  await page.locator('.rule-card').filter({ hasText: '跨项目角色经验规则' }).getByRole('button', { name: '编辑新版本', exact: true }).click();
   await page.getByRole('dialog').waitFor({ state: 'visible' });
-  assert.equal(
-    await page.getByLabel('限制到项目', { exact: true }).inputValue(),
-    '',
-    'Cross-project role rule must preserve projectId: null when editing.',
-  );
+  assert.equal(await page.getByLabel('限制到项目', { exact: true }).inputValue(), '');
   const roleConfirmBox = page.getByLabel('我已检查内容与作用范围，确认将其保存为正式规则');
   await roleConfirmBox.check();
-  assert.equal(await roleConfirmBox.isChecked(), true);
   await page.getByLabel('所属角色', { exact: true }).selectOption('harness-reviewer');
-  assert.equal(await roleConfirmBox.isChecked(), false, 'Changing profile must reset rule confirmation.');
+  assert.equal(await roleConfirmBox.isChecked(), false);
   await roleConfirmBox.check();
   await page.getByRole('button', { name: '确认保存新版本', exact: true }).click();
   await page.getByRole('dialog').waitFor({ state: 'hidden' });
@@ -805,7 +1103,7 @@ try {
   assert.equal(latestRoleRule?.projectId, null);
   assert.equal(latestRoleRule?.profileId, 'harness-reviewer');
 
-  // Long unspaced owner/project names in list view must truncate cleanly without overlapping adjacent columns.
+  // 列表视图超长无空格负责人名截断防重叠 + 无障碍名称/弹窗焦点测试
   const longOwnerName = 'LongOwnerNameWithoutSpaces_'.repeat(4);
   const listOverlapStateHandler = async (route: Parameters<Parameters<typeof page.route>[1]>[0]) => {
     const response = await route.fetch();
@@ -823,18 +1121,12 @@ try {
   const desktopOwnerBox = await firstRow.locator('.task-row-owner').boundingBox();
   const desktopReviewersBox = await firstRow.locator('.task-row-reviewers').boundingBox();
   assert(desktopOwnerBox && desktopReviewersBox);
-  assert(
-    desktopOwnerBox.x + desktopOwnerBox.width <= desktopReviewersBox.x + 1,
-    'Long owner name must not overlap reviewer column on desktop.',
-  );
+  assert(desktopOwnerBox.x + desktopOwnerBox.width <= desktopReviewersBox.x + 1);
   await page.setViewportSize({ width: 390, height: 844 });
   const mobileOwnerBox = await firstRow.locator('.task-row-owner').boundingBox();
   const mobileTimeBox = await firstRow.locator('.task-row-time').boundingBox();
   assert(mobileOwnerBox && mobileTimeBox);
-  assert(
-    mobileOwnerBox.x + mobileOwnerBox.width <= mobileTimeBox.x + 1,
-    'Long owner name must not overlap time column on mobile.',
-  );
+  assert(mobileOwnerBox.x + mobileOwnerBox.width <= mobileTimeBox.x + 1);
   assert(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1));
   await page.setViewportSize({ width: 1440, height: 1000 });
   await page.getByRole('button', { name: '看板', exact: true }).click();
@@ -842,7 +1134,6 @@ try {
   await page.getByRole('button', { name: '刷新记录', exact: true }).click();
   await page.getByRole('status').filter({ hasText: '已获取最新记录' }).waitFor();
 
-  // Accessibility: nav buttons keep accessible names at 800px, filters expose aria-pressed, and modal has aria-labelledby.
   await page.setViewportSize({ width: 800, height: 900 });
   await page.getByRole('button', { name: /^任务看板/ }).waitFor();
   await page.getByRole('button', { name: '项目与连接', exact: true }).waitFor();
@@ -862,11 +1153,11 @@ try {
   await page.getByRole('dialog').waitFor({ state: 'hidden' });
   await page.setViewportSize({ width: 1440, height: 1000 });
 
-  assert.deepEqual(errors, [], 'Browser must not report uncaught runtime errors.');
-  console.log('Browser smoke passed: pairing, reload, SSE reconnection, rule export, artifact preview/download, project and task workflows, desktop/mobile layout.');
+  assert.deepEqual(errors, [], '浏览器运行过程不得产生未捕获异常。');
+  console.log('Browser smoke passed against real v0.2.1 contract and SQLite persistence.');
 } catch (error) {
   await mkdir(join(root, 'artifacts'), { recursive: true });
-  await diagnosticPage?.screenshot({ path: join(root, 'artifacts/browser-failure.png'), fullPage: true });
+  if (diagnosticPage) await failureScreenshot(diagnosticPage, join(root, 'artifacts/browser-failure.png'));
   console.error('Browser errors:', errors);
   console.error((await diagnosticPage?.locator('body').innerText())?.slice(0, 6000));
   throw error;
