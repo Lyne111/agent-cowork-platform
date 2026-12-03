@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import type { Artifact, Question, Run, Task } from '../../../packages/protocol/src/index.js';
 import { apiFetch, type AppState, type QueueBlock, type WebTask } from './api.js';
-import { useIdempotentIntent, type Mutate } from './forms.js';
+import { summarizeExcerpt, useIdempotentIntent, type Mutate } from './forms.js';
 import type { TaskFocusTarget } from './types.js';
 import {
   downloadBlob,
@@ -724,10 +724,15 @@ export function TaskDetail({
     try {
       const path = `/api/tasks/${task.id}/comment`;
       const payload = { text: submittedText };
+      const excerpt = summarizeExcerpt(submittedText);
       const result = await mutate(
         path,
         { ...payload, requestId: commentIntent.requestIdForPayload(path, payload) },
         '讨论记录已保存',
+        {
+          label: '保存讨论记录',
+          targetSummary: excerpt ? `任务「${task.title}」：“${excerpt}”` : `任务「${task.title}」`,
+        },
       );
       if (result.ok) {
         commentIntent.clear();
@@ -751,6 +756,7 @@ export function TaskDetail({
         path,
         { ...payload, requestId: startIntent.requestIdForPayload(path, payload) },
         '已请求启动，执行状态以工具回执为准',
+        { label: '请求启动任务', targetSummary: `任务「${task.title}」（v${task.version}）` },
       );
       if (result.ok || result.outcome === 'rejected') {
         startIntent.clear();
@@ -1362,6 +1368,10 @@ export function AcceptanceForm({
         path,
         { ...payload, requestId: intent.requestIdForPayload(path, payload) },
         '已验收指定成果版本',
+        {
+          label: '提交成果验收',
+          targetSummary: `任务「${targetTask.title}」成果 v${artifact?.version ?? '?'}`,
+        },
       );
       if (result.ok) {
         intent.clear();
@@ -1473,6 +1483,10 @@ export function ContinueArtifactForm({
         path,
         { requestId: intent.requestIdForPayload(path, payload), ...payload },
         '已核对当前成果并解除此次错误冻结，可继续处理缺失的复核意见',
+        {
+          label: '继续当前成果',
+          targetSummary: `任务「${task.title}」成果 v${artifact?.version ?? '?'}`,
+        },
       );
       if (result.ok) {
         intent.clear();

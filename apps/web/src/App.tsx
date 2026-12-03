@@ -80,6 +80,7 @@ type PendingWrite = {
   body: unknown;
   requestId: string;
   label: string;
+  targetSummary?: string;
   success: string | ((data: unknown) => string);
   error: string;
 };
@@ -633,8 +634,18 @@ export function App() {
         setError(message);
       } else if (requestId && intentKey) {
         const label = options?.label ?? writeActionLabel(path);
+        const targetSummary = options?.targetSummary;
         setPendingWrites((current) => {
-          const nextItem: PendingWrite = { intentKey, path, body, requestId, label, success, error: message };
+          const nextItem: PendingWrite = {
+            intentKey,
+            path,
+            body,
+            requestId,
+            label,
+            targetSummary,
+            success,
+            error: message,
+          };
           return [...current.filter((item) => item.intentKey !== intentKey), nextItem];
         });
         setError(`无法确认操作是否已保存（${message}）。如重试，系统将沿用同一次请求编号防止重复写入。`);
@@ -898,32 +909,42 @@ export function App() {
             )}
             {pendingWrites.length > 0 &&
               !modal &&
-              pendingWrites.map((item) => (
-                <div key={item.intentKey} className="alert warning" role="status">
-                  <span>
-                    未确认操作「{item.label}」是否已保存（{item.error}），系统已保留原请求编号，可跨页面安全重试。
-                  </span>
-                  <div className="button-row">
-                    <button
-                      className="button small subtle"
-                      disabled={busy}
-                      onClick={() => void mutate(item.path, item.body, item.success, { label: item.label })}
-                    >
-                      重试上次提交
-                    </button>
-                    <button
-                      className="text-button"
-                      disabled={busy}
-                      onClick={() => {
-                        clearPendingIntent(item.intentKey);
-                        setError('');
-                      }}
-                    >
-                      放弃本次重试
-                    </button>
+              pendingWrites.map((item) => {
+                const description = item.targetSummary ? `${item.label}（${item.targetSummary}）` : item.label;
+                return (
+                  <div key={item.intentKey} className="alert warning" role="status">
+                    <span>
+                      未确认操作「{description}」是否已保存（{item.error}），系统已保留原请求编号，可跨页面安全重试。
+                    </span>
+                    <div className="button-row">
+                      <button
+                        className="button small subtle"
+                        disabled={busy}
+                        aria-label={`重试上次提交：${description}`}
+                        onClick={() =>
+                          void mutate(item.path, item.body, item.success, {
+                            label: item.label,
+                            targetSummary: item.targetSummary,
+                          })
+                        }
+                      >
+                        重试上次提交
+                      </button>
+                      <button
+                        className="text-button"
+                        disabled={busy}
+                        aria-label={`放弃本次重试：${description}`}
+                        onClick={() => {
+                          clearPendingIntent(item.intentKey);
+                          setError('');
+                        }}
+                      >
+                        放弃本次重试
+                      </button>
+                    </div>
                   </div>
-                </div>
-              ))}
+                );
+              })}
             {notice && (
               <div className="toast" role="status">
                 <Icon name="check" size={18} />

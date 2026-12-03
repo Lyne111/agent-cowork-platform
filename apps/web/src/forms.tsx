@@ -8,7 +8,14 @@ export type MutateResult =
   | { ok: true; refreshed: false; data: unknown; refreshError: string }
   | { ok: false; outcome: 'rejected' | 'unknown'; error: string; status?: number; code?: string };
 
-export type MutateOptions = { label?: string };
+export type MutateOptions = { label?: string; targetSummary?: string };
+
+/** 压缩空白并截断文本，用于在跨页重试横幅中展示简洁可读的目标摘要。 */
+export function summarizeExcerpt(text: string, max = 24): string {
+  const normalized = text.trim().replace(/\s+/g, ' ');
+  if (!normalized) return '';
+  return normalized.length > max ? `${normalized.slice(0, max)}…` : normalized;
+}
 
 export type Mutate = (
   path: string,
@@ -253,10 +260,12 @@ export function ProfileForm({ state, busy, mutate, done, profile }: Common & { p
         enabled,
       };
       const path = '/api/profiles';
+      const trimmedName = name.trim();
       const result = await mutate(
         path,
         { ...payload, requestId: intent.requestIdForPayload(path, payload) },
         '角色档案已保存',
+        { label: '保存角色档案', targetSummary: trimmedName ? `角色「${trimmedName}」` : undefined },
       );
       if (result.ok) {
         intent.clear();
@@ -366,10 +375,15 @@ export function RuleForm({ state, busy, mutate, done, rule }: Common & { rule?: 
         confirmed: true,
       };
       const path = '/api/rules';
+      const excerpt = summarizeExcerpt(content);
       const result = await mutate(
         path,
         { ...payload, requestId: intent.requestIdForPayload(path, payload) },
         '规则新版本已保存，后续执行采用',
+        {
+          label: '保存规则版本',
+          targetSummary: excerpt ? `${scopeLabels[scope]}规则：“${excerpt}”` : `${scopeLabels[scope]}规则`,
+        },
       );
       if (result.ok) {
         intent.clear();
@@ -555,10 +569,12 @@ export function TaskForm({ state, busy, mutate, done }: Common) {
     try {
       const payload = { projectId, title, goal, criteria, ownerId, reviewerIds };
       const path = '/api/tasks';
+      const trimmedTitle = title.trim();
       const result = await mutate(
         path,
         { ...payload, requestId: intent.requestIdForPayload(path, payload) },
         '任务已创建，可在详情中检查流程并启动',
+        { label: '创建任务', targetSummary: trimmedTitle ? `任务「${trimmedTitle}」` : undefined },
       );
       if (result.ok) {
         intent.clear();
@@ -684,6 +700,7 @@ export function ReworkForm({ state, task, busy, mutate, done }: Common & { task:
         path,
         { ...payload, requestId: intent.requestIdForPayload(path, payload) },
         '返工要求已保存，新一轮执行需重新启动',
+        { label: '确认返工并新建轮次', targetSummary: `任务「${task.title}」` },
       );
       if (result.ok) {
         intent.clear();

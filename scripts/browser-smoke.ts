@@ -269,7 +269,7 @@ try {
   assert(!projectErrorText.includes('沿用同一次请求编号'), '无 requestId 接口失败不得错误承诺按编号去重。');
   await page.getByRole('button', { name: '关闭弹窗', exact: true }).click();
   await page.getByRole('dialog').waitFor({ state: 'hidden' });
-  assert.equal(await page.getByRole('button', { name: '重试上次提交', exact: true }).count(), 0);
+  assert.equal(await page.getByRole('button', { name: /^重试上次提交/ }).count(), 0);
   await page.unroute('**/api/projects', failProjectHandler);
 
   // 创建两条内容相同的独立任务
@@ -321,7 +321,7 @@ try {
     1,
     '写入成功后刷新失败不得残留或重复写入。',
   );
-  assert.equal(await page.getByRole('button', { name: '重试上次提交', exact: true }).count(), 0);
+  assert.equal(await page.getByRole('button', { name: /^重试上次提交/ }).count(), 0);
   holdAutoRetryBeforeClick = true;
   failStateForComment = false;
   await page.getByRole('button', { name: '重试刷新', exact: true }).click();
@@ -361,8 +361,12 @@ try {
   await page.route(/\/api\/tasks\/[^/]+\/comment$/, bannerSamePageHandler);
   await page.getByLabel('补充任务讨论', { exact: true }).fill('同页横幅重试清空草稿');
   await page.getByRole('button', { name: '记录讨论', exact: true }).click();
-  await page.getByRole('button', { name: '重试上次提交', exact: true }).waitFor();
-  await page.getByRole('button', { name: '重试上次提交', exact: true }).click();
+  const samePageBannerRetryBtn = page.getByRole('button', {
+    name: '重试上次提交：保存讨论记录（任务「补充使用文档」：“同页横幅重试清空草稿”）',
+    exact: true,
+  });
+  await samePageBannerRetryBtn.waitFor();
+  await samePageBannerRetryBtn.click();
   await page.locator('.timeline').getByText('同页横幅重试清空草稿', { exact: true }).waitFor();
   assert.equal(bannerSamePageIds[0], bannerSamePageIds[1], '同页横幅重试必须沿用同一次 requestId。');
   assert.equal(
@@ -382,8 +386,12 @@ try {
 
   await page.getByLabel('补充任务讨论', { exact: true }).fill('横幅重放在途旧草稿');
   await page.getByRole('button', { name: '记录讨论', exact: true }).click();
-  await page.getByRole('button', { name: '重试上次提交', exact: true }).waitFor();
-  await page.getByRole('button', { name: '重试上次提交', exact: true }).click();
+  const samePageDraftRetryBtn = page.getByRole('button', {
+    name: '重试上次提交：保存讨论记录（任务「补充使用文档」：“横幅重放在途旧草稿”）',
+    exact: true,
+  });
+  await samePageDraftRetryBtn.waitFor();
+  await samePageDraftRetryBtn.click();
   await waitBannerRetry;
   await page.getByLabel('补充任务讨论', { exact: true }).fill('横幅重放期间新草稿');
   releaseBannerRetry();
@@ -471,14 +479,18 @@ try {
   const activeTaskId = decodeURIComponent(new URL(currentTaskUrl).hash.replace(/^#tasks\//, '').split('?')[0]);
   await page.getByLabel('补充任务讨论', { exact: true }).fill('跨页恢复同一写入');
   await page.getByRole('button', { name: '记录讨论', exact: true }).click();
-  await page.getByRole('button', { name: '重试上次提交', exact: true }).waitFor();
+  const crossNavRetryBtn = page.getByRole('button', {
+    name: '重试上次提交：保存讨论记录（任务「补充使用文档」：“跨页恢复同一写入”）',
+    exact: true,
+  });
+  await crossNavRetryBtn.waitFor();
 
   // 离开任务详情页到看板，工作台级横幅继续保留“重试上次提交”与“放弃本次重试”
   await page.getByRole('button', { name: /^任务看板/ }).click();
-  await page.getByRole('button', { name: '重试上次提交', exact: true }).waitFor();
-  await page.getByRole('button', { name: '重试上次提交', exact: true }).click();
+  await crossNavRetryBtn.waitFor();
+  await crossNavRetryBtn.click();
   await page.locator('.toast').filter({ hasText: '讨论记录已保存' }).waitFor();
-  await page.getByRole('button', { name: '重试上次提交', exact: true }).waitFor({ state: 'hidden' });
+  await crossNavRetryBtn.waitFor({ state: 'hidden' });
   assert.equal(crossNavIds.length, 2);
   assert.equal(crossNavIds[0], crossNavIds[1], '跨页面从横幅重试必须沿用原来的 requestId。');
   assert.equal(
@@ -519,9 +531,13 @@ try {
   await page.route(/\/api\/tasks\/[^/]+\/comment$/, abortTestHandler);
   await page.getByLabel('补充任务讨论', { exact: true }).fill('放弃后清除横幅');
   await page.getByRole('button', { name: '记录讨论', exact: true }).click();
-  await page.getByRole('button', { name: '放弃本次重试', exact: true }).waitFor();
-  await page.getByRole('button', { name: '放弃本次重试', exact: true }).click();
-  await page.getByRole('button', { name: '重试上次提交', exact: true }).waitFor({ state: 'hidden' });
+  const abandonBtn = page.getByRole('button', {
+    name: '放弃本次重试：保存讨论记录（任务「补充使用文档」：“放弃后清除横幅”）',
+    exact: true,
+  });
+  await abandonBtn.waitFor();
+  await abandonBtn.click();
+  await page.getByRole('button', { name: /^重试上次提交/ }).waitFor({ state: 'hidden' });
   await page.getByLabel('补充任务讨论', { exact: true }).fill('');
   await page.unroute(/\/api\/tasks\/[^/]+\/comment$/, abortTestHandler);
 
@@ -1284,6 +1300,117 @@ try {
   await page.unroute(/\/api\/tasks\/[^/]+\/accept$/, acceptPostHandler);
   await page.getByRole('button', { name: '刷新记录', exact: true }).click();
   await page.getByRole('status').filter({ hasText: '已获取最新记录' }).waitFor();
+
+  // Must-fix #2（9eafe98 复审）：两笔未决验收同时在看板出现可区分的目标任务与成果版次及按钮名称，点击只验收选中任务
+  const acceptTaskA = server.core.createTask({
+    requestId: 'multi-accept-a',
+    projectId: project.id,
+    title: '并发未决验收任务甲',
+    goal: '验证双笔未决验收横幅可区分',
+    criteria: '准确分辨任务甲',
+    ownerId: 'codex-implementer',
+  });
+  const acceptTaskB = server.core.createTask({
+    requestId: 'multi-accept-b',
+    projectId: project.id,
+    title: '并发未决验收任务乙',
+    goal: '验证双笔未决验收横幅可区分',
+    criteria: '准确分辨任务乙',
+    ownerId: 'codex-implementer',
+  });
+  for (const [tag, t] of [
+    ['a', acceptTaskA],
+    ['b', acceptTaskB],
+  ] as const) {
+    const ws = await createTaskWorkspace(project.path, baseCommit, join(server.dataDir, 'workspaces'), t.id);
+    const impl = server.core.enqueueTask({
+      requestId: `multi-${tag}-impl`,
+      taskId: t.id,
+      expectedVersion: t.version,
+      workspacePath: ws.path,
+    });
+    assert.equal(server.core.claimNext()?.id, impl.id);
+    await writeFile(join(ws.path, `out-${tag}.txt`), `artifact ${tag}\n`);
+    server.core.confirmResult({ runId: impl.id, status: 'succeeded', evidence: `impl ${tag} done` });
+    const snap = await captureArtifact({
+      workspacePath: ws.path,
+      baseCommit,
+      artifactRoot: join(server.dataDir, 'artifacts'),
+      artifactId: `multi-art-${tag}`,
+      runId: impl.id,
+    });
+    server.core.addArtifact(
+      {
+        runId: impl.id,
+        baseCommit,
+        path: snap.path,
+        hash: snap.artifactHash,
+        files: snap.manifest,
+        diff: await readFile(snap.diffPath, 'utf8'),
+        summary: `并发验收成果 ${tag}`,
+      },
+      snap.snapshotPath,
+    );
+  }
+  let dropTwoAccepts = 2;
+  const twoAcceptHandler = async (route: Parameters<Parameters<typeof page.route>[1]>[0]) => {
+    if (route.request().method() === 'POST' && dropTwoAccepts > 0) {
+      dropTwoAccepts--;
+      await route.fulfill({
+        status: 503,
+        contentType: 'application/json',
+        body: JSON.stringify({ error: '连接中断', code: 'UNAVAILABLE' }),
+      });
+      return;
+    }
+    await route.fallback();
+  };
+  await page.route(/\/api\/tasks\/[^/]+\/accept$/, twoAcceptHandler);
+  await page.getByRole('button', { name: /^任务看板/ }).click();
+  for (const title of [acceptTaskA.title, acceptTaskB.title]) {
+    await page.locator('.task-card').filter({ hasText: title }).click();
+    await page.getByRole('button', { name: '验收当前成果', exact: true }).click();
+    await page.getByRole('dialog').waitFor({ state: 'visible' });
+    await page.getByLabel('我已检查对应成果、证据和复核意见，确认接受这一版').check();
+    await page.getByRole('button', { name: '确认通过验收', exact: true }).click();
+    await page.getByRole('dialog').getByRole('alert').filter({ hasText: '无法确认操作是否已保存' }).waitFor();
+    await page.getByRole('button', { name: '关闭弹窗', exact: true }).click();
+    await page.getByRole('dialog').waitFor({ state: 'hidden' });
+    await page.getByRole('button', { name: /^任务看板/ }).click();
+  }
+  const retryAcceptABtn = page.getByRole('button', {
+    name: '重试上次提交：提交成果验收（任务「并发未决验收任务甲」成果 v1）',
+    exact: true,
+  });
+  const retryAcceptBBtn = page.getByRole('button', {
+    name: '重试上次提交：提交成果验收（任务「并发未决验收任务乙」成果 v1）',
+    exact: true,
+  });
+  const discardAcceptABtn = page.getByRole('button', {
+    name: '放弃本次重试：提交成果验收（任务「并发未决验收任务甲」成果 v1）',
+    exact: true,
+  });
+  const discardAcceptBBtn = page.getByRole('button', {
+    name: '放弃本次重试：提交成果验收（任务「并发未决验收任务乙」成果 v1）',
+    exact: true,
+  });
+  await retryAcceptABtn.waitFor();
+  await retryAcceptBBtn.waitFor();
+  assert.equal(await discardAcceptABtn.count(), 1);
+  assert.equal(await discardAcceptBBtn.count(), 1);
+  assert.equal(
+    server.core.snapshot().acceptances.filter(a => a.taskId === acceptTaskA.id || a.taskId === acceptTaskB.id).length,
+    0,
+  );
+  await retryAcceptBBtn.click();
+  await retryAcceptBBtn.waitFor({ state: 'hidden' });
+  await page.locator('.toast').filter({ hasText: '已验收指定成果版本' }).waitFor();
+  const acceptAfterB = server.core.snapshot().acceptances;
+  assert.equal(acceptAfterB.filter(a => a.taskId === acceptTaskB.id).length, 1, '应真实通过任务乙的验收。');
+  assert.equal(acceptAfterB.filter(a => a.taskId === acceptTaskA.id).length, 0, '任务甲绝不能被误验收。');
+  await discardAcceptABtn.click();
+  await retryAcceptABtn.waitFor({ state: 'hidden' });
+  await page.unroute(/\/api\/tasks\/[^/]+\/accept$/, twoAcceptHandler);
 
   // 跨项目角色经验规则保留 projectId: null 并在变更角色时重置确认框
   await page.getByRole('button', { name: '项目与连接', exact: true }).click();
