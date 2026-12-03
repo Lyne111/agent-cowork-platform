@@ -540,6 +540,16 @@ function ArtifactCard({
   );
 }
 
+/** 对齐服务端 Core.skipReview 范围：仅匹配当前流程、负责人代次与成果版本的复核执行。 */
+function isCurrentReviewRun(run: Run, task: Task): boolean {
+  return (
+    run.role === 'review' &&
+    run.flow === task.flow &&
+    run.ownerGeneration === task.ownerGeneration &&
+    run.artifactId === task.artifactId
+  );
+}
+
 export function TaskDetail({
   state,
   task,
@@ -584,11 +594,11 @@ export function TaskDetail({
   const stoppingRuns = runs.filter((run) => run.status === 'stopping');
   const currentFlowRuns = runs.filter((run) => run.flow === task.flow);
   const blockedQueuedReviews = currentFlowRuns.filter(
-    (run) => run.role === 'review' && run.status === 'queued' && Boolean(state.queueBlocks?.[run.id]),
+    (run) => isCurrentReviewRun(run, task) && run.status === 'queued' && Boolean(state.queueBlocks?.[run.id]),
   );
   const failedReviewRuns = currentFlowRuns.filter(
     (run) =>
-      run.role === 'review' &&
+      isCurrentReviewRun(run, task) &&
       ['succeeded', 'failed', 'stopped'].includes(run.status) &&
       !reviews.some((review) => review.artifactId === task.artifactId && review.profileId === run.profileId),
   );
@@ -1069,19 +1079,18 @@ export function TaskDetail({
                         (run) =>
                           run.profileId === id &&
                           run.flow === task.flow &&
-                          ['sending', 'accepted', 'running', 'waiting_user', 'stopping', 'unverified'].includes(
-                            run.status,
-                          ),
+                          !['succeeded', 'failed', 'stopped'].includes(run.status) &&
+                          !(run.status === 'queued' && isCurrentReviewRun(run, task)),
                       ),
                   )
                   .map((id) => {
                     const queuedRun = currentFlowRuns.find(
-                      (run) => run.profileId === id && run.role === 'review' && run.status === 'queued',
+                      (run) => run.profileId === id && isCurrentReviewRun(run, task) && run.status === 'queued',
                     );
                     const endedRun = currentFlowRuns.find(
                       (run) =>
                         run.profileId === id &&
-                        run.role === 'review' &&
+                        isCurrentReviewRun(run, task) &&
                         ['succeeded', 'failed', 'stopped'].includes(run.status),
                     );
                     const queueBlock = queuedRun ? state.queueBlocks?.[queuedRun.id] : undefined;
