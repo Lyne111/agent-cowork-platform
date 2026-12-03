@@ -75,15 +75,15 @@ test('headless CLI pairs through its parent IPC channel and keeps codes out of r
     await removeFixture(dir);
   }
 });
-async function fixture(runtimes?: Parameters<typeof buildServer>[0]['runtimes']) {
+async function fixture(runtimes?: Parameters<typeof buildServer>[0]['runtimes'], port = 3210) {
   const root = await mkdtemp(join(tmpdir(), 'acw-http-'));
   const projectPath = join(root, '中文 project');
   await mkdir(projectPath);
   git(projectPath, 'init'); git(projectPath, 'config', 'user.name', 'Fixture'); git(projectPath, 'config', 'user.email', 'fixture@example.invalid');
   await writeFile(join(projectPath, 'README.md'), 'Committed baseline\n');
   git(projectPath, 'add', '.'); git(projectPath, 'commit', '-m', 'baseline');
-  const server = await buildServer({ dataDir: join(root, 'data'), probe: async () => [], runtimes });
-  const headers = await pairHeaders(server);
+  const server = await buildServer({ dataDir: join(root, 'data'), probe: async () => [], runtimes, port });
+  const headers = await pairHeaders(server, `127.0.0.1:${port}`);
   const post = (url: string, payload: Record<string, unknown>) => server.app.inject({ method: 'POST', url, headers, payload });
   return { ...server, root, projectPath, headers, post, async cleanup() { await server.app.close(); await removeFixture(root); } };
 }
@@ -700,6 +700,69 @@ test('re-enabling an employee resumes its queued work without requiring an unrel
     await f.scheduler.idle();
     assert.equal(f.core.getTask(task.id).status, 'awaiting_acceptance');
   } finally { await f.cleanup(); }
+});
+
+test('state returns the final durable event sequence of each snapshot', async () => {
+  const f = await fixture();
+  try {
+    const state = async () => (await f.app.inject({ url: '/api/state', headers: f.headers })).json();
+    assert.equal((await state()).lastEventSeq, 0);
+    const project = (await f.post('/api/projects', { name: '事件序号', path: f.projectPath })).json();
+    const task = f.core.createTask({ requestId: 'cursor', projectId: project.id, title: '快照', goal: '目标', criteria: '条件', ownerId: 'codex-implementer' });
+    const before = await state();
+    const after = f.core.comment(task.id, '新事件');
+    const next = await state();
+    assert.equal(before.lastEventSeq, before.events.at(-1).seq);
+    assert.equal(next.lastEventSeq, after.seq);
+    assert.deepEqual(f.core.eventsAfter(before.lastEventSeq).map(event => event.id), [after.id]);
+  } finally { await f.cleanup(); }
+});
+
+test('global writes notify connected SSE readers without consuming a task event sequence', { timeout: 15_000 }, async () => {
+  const port = await freePort();
+  const f = await fixture(undefined, port);
+  const abort = new AbortController();
+  try {
+    await f.app.listen({ host: '127.0.0.1', port });
+    const stream = await fetch(`http://127.0.0.1:${port}/api/events`, { headers: { authorization: f.headers.authorization },
+      signal: AbortSignal.any([abort.signal, AbortSignal.timeout(8_000)]) });
+    const reader = stream.body!.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    async function frame(): Promise<string> {
+      while (!buffer.includes('\n\n')) {
+        const chunk = await reader.read();
+        assert.equal(chunk.done, false);
+        buffer += decoder.decode(chunk.value, { stream: true });
+      }
+      const end = buffer.indexOf('\n\n');
+      const value = buffer.slice(0, end);
+      buffer = buffer.slice(end + 2);
+      return value;
+    }
+    assert.equal(await frame(), ': connected');
+    const globalWrite = async (url: string, body: Record<string, unknown>) => {
+      const response = await f.post(url, body);
+      assert.equal(response.statusCode, 200);
+      assert.equal(await frame(), 'event: change\ndata: {"global":true}');
+      return response.json();
+    };
+    const project = await globalWrite('/api/projects', { name: '项目', path: f.projectPath });
+    const profile = { name: '复核', role: 'reviewer', provider: 'codex' };
+    const saved = await globalWrite('/api/profiles', profile);
+    await globalWrite('/api/profiles', { ...profile, id: saved.id, expectedVersion: saved.version, enabled: false });
+    const rule = { scope: 'global', kind: 'rule', content: '第一版', confirmed: true };
+    const revision = await globalWrite('/api/rules', rule);
+    await globalWrite('/api/rules', { ...rule, id: revision.id, expectedVersion: revision.version, content: '第二版' });
+    await globalWrite('/api/control/pause', { paused: true });
+    await globalWrite('/api/control/pause', { paused: false });
+    await globalWrite('/api/control/stop-all', {});
+    assert.deepEqual(f.core.eventsAfter(0), []);
+    const task = f.core.createTask({ requestId: 'stream', projectId: project.id, title: 'task', goal: 'goal', criteria: 'done', ownerId: 'codex-implementer' });
+    const change = await frame();
+    assert.match(change, /^id: 1\nevent: change\n/);
+    assert.equal(JSON.parse(change.split('\ndata: ')[1]).taskId, task.id);
+  } finally { abort.abort(); await f.cleanup(); }
 });
 
 test('SSE resumes after a persisted sequence and active streams close with the server', { timeout: 10_000 }, async () => {

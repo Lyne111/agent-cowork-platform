@@ -13,7 +13,7 @@ const id = () => randomUUID();
 const providers: Provider[] = ['codex','antigravity','deepseek-harness'];
 type ContinueArtifactInput = { requestId: string; taskId: string; expectedVersion: number; artifactId: string };
 type VerifiedArtifact = { runId: string; baseCommit: string; artifactHash: string; snapshotPath: string };
-type StateSnapshot = Omit<Snapshot, 'tasks'> & { tasks: (Task & { continuable?: boolean })[]; queueBlocks: Record<string, QueueBlock> };
+type StateSnapshot = Omit<Snapshot, 'tasks'> & { tasks: (Task & { continuable?: boolean })[]; queueBlocks: Record<string, QueueBlock>; lastEventSeq: number };
 
 export class Core {
   private readonly store: Store;
@@ -24,7 +24,13 @@ export class Core {
   }
   close(): void { this.store.close(); }
   snapshot(available?: (run: Run) => boolean): StateSnapshot {
-    const state: Snapshot = { projects:this.store.all('projects'),profiles:this.store.all('profiles'),rules:this.store.all('rules'),tasks:this.store.all('tasks'),runs:this.store.all('runs'),commands:this.store.all('commands'),events:this.store.eventsAfter(0),artifacts:this.store.all('artifacts'),reviews:this.store.all('reviews'),approvals:this.store.all('approvals'),questions:this.store.all('questions'),acceptances:this.store.all('acceptances'),paused:this.store.setting('paused',false) };
+    const state = this.store.transaction<Snapshot>(() => ({
+      projects: this.store.all('projects'), profiles: this.store.all('profiles'), rules: this.store.all('rules'),
+      tasks: this.store.all('tasks'), runs: this.store.all('runs'), commands: this.store.all('commands'),
+      events: this.store.eventsAfter(0), artifacts: this.store.all('artifacts'), reviews: this.store.all('reviews'),
+      approvals: this.store.all('approvals'), questions: this.store.all('questions'), acceptances: this.store.all('acceptances'),
+      paused: this.store.setting('paused', false),
+    }), 'read');
     const tasks = new Map(state.tasks.map(task => [task.id, task]));
     const profiles = new Map(state.profiles.map(profile => [profile.id, profile]));
     const queueBlocks: Record<string, QueueBlock> = {};
@@ -33,7 +39,7 @@ export class Core {
       const block = dispatchBlock(run, tasks.get(run.taskId)!, profiles.get(run.profileId)!, state.paused, available);
       if (block) queueBlocks[run.id] = block;
     }
-    return { ...state, queueBlocks, tasks: state.tasks.map(task => {
+    return { ...state, lastEventSeq: state.events.at(-1)?.seq ?? 0, queueBlocks, tasks: state.tasks.map(task => {
       if (task.freezeReason !== 'error') return task;
       const artifact = state.artifacts.find(item => item.id === task.artifactId);
       return { ...task, continuable: hasLegacyVerdictFreeze(task, artifact, state.runs, state.reviews, state.events) };
@@ -45,6 +51,8 @@ export class Core {
   getProfile(profileId: string): RoleProfile { return this.required<RoleProfile>('profiles',profileId); }
   getArtifact(artifactId: string): Artifact { return this.required<Artifact>('artifacts',artifactId); }
   eventsAfter(seq: number): Event[] { assert(Number.isSafeInteger(seq)&&seq>=0,'INVALID_INPUT','Invalid event sequence.',400); return this.store.eventsAfter(seq); }
+  globalRevision(): number { return this.store.setting('globalRevision', 0); }
+  private markGlobalChange(): void { this.store.setSetting('globalRevision', this.globalRevision() + 1); }
 
   addProject(input: { name: string; path: string; baseCommit: string }): Project {
     return this.store.transaction(() => {
@@ -52,6 +60,7 @@ export class Core {
       const existing = this.store.all<Project>('projects').find(p=>this.workspaceKey(p.path)===this.workspaceKey(path)&&p.baseCommit===input.baseCommit);
       if (existing) return existing;
       assert(/^[a-f0-9]{40,64}$/i.test(input.baseCommit),'INVALID_BASE','A full committed Git baseline is required.',400);
+      this.markGlobalChange();
       return this.store.put('projects',{id:id(),name:text(input.name,'Project name',200),path,baseCommit:input.baseCommit,createdAt:now()});
     });
   }
@@ -63,6 +72,7 @@ export class Core {
       if (previous) assert(input.expectedVersion===previous.version,'STALE_VERSION','Profile changed; refresh before saving.');
       const profile: RoleProfile = {id:previous?.id??id(),version:(previous?.version??0)+1,name:text(input.name,'Profile name',100),role:input.role,provider:input.provider,model:input.model??null,instructions:input.instructions??'',enabled:input.enabled??previous?.enabled??true,createdAt:previous?.createdAt??now(),updatedAt:now()};
       assert(profile.instructions.length<=100_000,'INVALID_INPUT','Role instructions are too long.',400);
+      this.markGlobalChange();
       return this.store.put('profiles',profile);
     });
   }
@@ -80,6 +90,7 @@ export class Core {
       if(input.scope==='project') assert(projectId&&!profileId,'INVALID_SCOPE','Project rules need a project only.',400);
       if(input.scope==='role') assert(profileId,'INVALID_SCOPE','Role rules need a profile.',400);
       if(input.scope==='global') assert(!projectId&&!profileId,'INVALID_SCOPE','Global rules cannot carry project or role restrictions.',400);
+      this.markGlobalChange();
       return this.store.put('rules',{id:previous?.id??id(),revisionId:id(),version:(previous?.version??0)+1,scope:input.scope,projectId,profileId,kind:input.kind,content:text(input.content,'Rule content'),source:input.source??'User entered',confirmed:true,createdAt:now()});
     });
   }
@@ -175,6 +186,7 @@ export class Core {
   setPaused(paused: boolean): boolean {
     assert(typeof paused === 'boolean', 'INVALID_INPUT', 'paused must be boolean.', 400);
     return this.store.transaction(() => {
+      if (this.store.setting('paused', false) !== paused) this.markGlobalChange();
       this.store.setSetting('paused', paused);
       if (!paused) this.store.setSetting('stopScope', null);
       return paused;

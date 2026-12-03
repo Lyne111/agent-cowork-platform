@@ -45,9 +45,9 @@ export class Store {
       `);
     });
   }
-  transaction<T>(action: () => T): T {
+  transaction<T>(action: () => T, mode: 'read' | 'write' = 'write'): T {
     if (this.depth) return action();
-    this.db.exec('BEGIN IMMEDIATE'); this.depth++;
+    this.db.exec(mode === 'read' ? 'BEGIN' : 'BEGIN IMMEDIATE'); this.depth++;
     try { const result = action(); this.db.exec('COMMIT'); return result; }
     catch (error) { this.db.exec('ROLLBACK'); throw error; }
     finally { this.depth--; }

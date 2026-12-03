@@ -209,6 +209,7 @@ export async function buildServer(options: ServerOptions) {
     const after = request.headers['last-event-id'] ?? request.query.after ?? '0';
     if (typeof after !== 'string' || !/^\d+$/.test(after) || !Number.isSafeInteger(Number(after))) throw new HttpError('INVALID_CURSOR', '事件序号无效。');
     let cursor = Number(after);
+    let globalRevision = core.globalRevision();
     reply.hijack();
     reply.raw.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-store', 'Connection': 'keep-alive', 'X-Content-Type-Options': 'nosniff' });
     reply.raw.write(': connected\n\n');
@@ -217,6 +218,11 @@ export async function buildServer(options: ServerOptions) {
       for (const event of core.eventsAfter(cursor)) {
         reply.raw.write(`id: ${event.seq}\nevent: change\ndata: ${JSON.stringify(event)}\n\n`);
         cursor = event.seq;
+      }
+      const current = core.globalRevision();
+      if (current !== globalRevision) {
+        reply.raw.write('event: change\ndata: {"global":true}\n\n');
+        globalRevision = current;
       }
     };
     emit();
