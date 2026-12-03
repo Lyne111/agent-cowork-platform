@@ -667,8 +667,10 @@ export function TaskDetail({
     }
     if (focusState.openArtifacts && lastAutoTabKeyRef.current !== focusKey) {
       lastAutoTabKeyRef.current = focusKey;
-      setTab('artifacts');
-      return;
+      if (tab !== 'artifacts') {
+        setTab('artifacts');
+        return;
+      }
     }
     if (!focusState.valid || handledFocusKeyRef.current === focusKey) return;
     const container = document.querySelector<HTMLElement>(`[data-focus-id="${CSS.escape(focusKey)}"]`);
