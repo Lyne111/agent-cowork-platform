@@ -270,7 +270,7 @@ export function RuleForm({ state, busy, mutate, done, rule }: Common & { rule?: 
   const intent = useIdempotentIntent();
   const [submitting, setSubmitting] = useState(false);
   const [scope, setScope] = useState<RuleRevision['scope']>(rule?.scope || 'project');
-  const [projectId, setProjectId] = useState(rule?.projectId || state.projects[0]?.id || '');
+  const [projectId, setProjectId] = useState(rule ? (rule.projectId ?? '') : state.projects[0]?.id || '');
   const [profileId, setProfileId] = useState(rule?.profileId || state.profiles[0]?.id || '');
   const [kind, setKind] = useState<RuleRevision['kind']>(rule?.kind || 'rule');
   const [content, setContent] = useState(rule?.content || '');
@@ -384,7 +384,14 @@ export function RuleForm({ state, busy, mutate, done, rule }: Common & { rule?: 
       )}
       {scope === 'role' && (
         <Field label="所属角色">
-          <select value={profileId} onChange={(e) => setProfileId(e.target.value)} required>
+          <select
+            value={profileId}
+            onChange={(e) => {
+              setProfileId(e.target.value);
+              setConfirmed(false);
+            }}
+            required
+          >
             {state.profiles.map((profile) => (
               <option key={profile.id} value={profile.id}>
                 {profile.name}

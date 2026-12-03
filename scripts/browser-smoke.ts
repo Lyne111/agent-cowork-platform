@@ -773,6 +773,38 @@ try {
   await page.getByRole('button', { name: '刷新记录', exact: true }).click();
   await page.getByRole('status').filter({ hasText: '已获取最新记录' }).waitFor();
 
+  // Editing a cross-project role rule preserves projectId: null and resets confirmation on profile change.
+  await page.getByRole('button', { name: '项目与连接', exact: true }).click();
+  await page.getByRole('button', { name: '新增 / 导入', exact: true }).click();
+  await page.getByLabel('作用层次', { exact: true }).selectOption('role');
+  await page.getByLabel('限制到项目', { exact: true }).selectOption('');
+  await page.getByLabel('规则内容', { exact: true }).fill('跨项目角色经验规则');
+  await page.getByLabel('我已检查内容与作用范围，确认将其保存为正式规则').check();
+  await page.getByRole('button', { name: '确认保存规则', exact: true }).click();
+  await page.getByRole('dialog').waitFor({ state: 'hidden' });
+  await page
+    .locator('.rule-card')
+    .filter({ hasText: '跨项目角色经验规则' })
+    .getByRole('button', { name: '编辑新版本', exact: true })
+    .click();
+  await page.getByRole('dialog').waitFor({ state: 'visible' });
+  assert.equal(
+    await page.getByLabel('限制到项目', { exact: true }).inputValue(),
+    '',
+    'Cross-project role rule must preserve projectId: null when editing.',
+  );
+  const roleConfirmBox = page.getByLabel('我已检查内容与作用范围，确认将其保存为正式规则');
+  await roleConfirmBox.check();
+  assert.equal(await roleConfirmBox.isChecked(), true);
+  await page.getByLabel('所属角色', { exact: true }).selectOption('harness-reviewer');
+  assert.equal(await roleConfirmBox.isChecked(), false, 'Changing profile must reset rule confirmation.');
+  await roleConfirmBox.check();
+  await page.getByRole('button', { name: '确认保存新版本', exact: true }).click();
+  await page.getByRole('dialog').waitFor({ state: 'hidden' });
+  const latestRoleRule = server.core.snapshot().rules.filter(rule => rule.content === '跨项目角色经验规则').at(-1);
+  assert.equal(latestRoleRule?.projectId, null);
+  assert.equal(latestRoleRule?.profileId, 'harness-reviewer');
+
   assert.deepEqual(errors, [], 'Browser must not report uncaught runtime errors.');
   console.log('Browser smoke passed: pairing, reload, SSE reconnection, rule export, artifact preview/download, project and task workflows, desktop/mobile layout.');
 } catch (error) {
