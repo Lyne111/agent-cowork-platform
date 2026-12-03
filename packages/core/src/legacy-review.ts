@@ -1,7 +1,11 @@
 import type { Artifact, Event, Review, Run, Task } from '../../protocol/src/index.js';
 
 // v0.2.0 persisted the reason on the task, without a review run ID.
-const missingVerdict = '成果或复核记录保存失败：复核执行没有返回有效意见。';
+const missingVerdictErrors = new Set([
+  '成果或复核记录保存失败：复核执行没有返回有效意见。',
+  '成果或复核记录保存失败：Review must be nonempty text (maximum 100000 characters).',
+  '成果或复核记录保存失败：Unknown review verdict.',
+]);
 
 export function hasLegacyVerdictFreeze(task: Task, artifact: Artifact | undefined, runs: Run[], reviews: Review[], events: Event[]): boolean {
   if (!task.frozen || task.status !== 'blocked' || task.freezeReason !== 'error' || task.cancelRequested
@@ -20,6 +24,6 @@ export function hasLegacyVerdictFreeze(task: Task, artifact: Artifact | undefine
   if (flowEvents.some(e => e.source === 'user' && ['task.stop_requested', 'task.cancel_requested'].includes(e.type))) return false;
   const block = flowEvents.findLast(e => e.type === 'task.blocked' && e.source === 'system' && e.runId === null);
   const saved = flowEvents.find(e => e.type === 'artifact.saved' && e.source === 'tool' && e.runId === writer.id);
-  return !!saved && block?.text === missingVerdict && flowEvents.some(e => e.seq > saved.seq && e.seq < block.seq
+  return !!saved && !!block && missingVerdictErrors.has(block.text) && flowEvents.some(e => e.seq > saved.seq && e.seq < block.seq
     && e.source === 'tool' && ['run.succeeded', 'run.result'].includes(e.type) && missing.some(run => run.id === e.runId));
 }
