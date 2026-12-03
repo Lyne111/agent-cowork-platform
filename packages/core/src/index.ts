@@ -122,6 +122,7 @@ export class Core {
       assert(!task.frozen&&!['completed','cancelled'].includes(task.status),'TASK_FROZEN','Task cannot dispatch review.');
       assert(artifact.taskId===task.id&&task.artifactId===artifact.id,'STALE_ARTIFACT','Review must target the current fixed artifact.');
       assert(task.reviewerIds.includes(input.profileId),'NOT_ASSIGNED','Reviewer was not assigned to this task.',403);
+      assert(this.store.reviewInContinuationScope(artifact.id), 'REVIEW_SCOPE_CLOSED', '该成果仅恢复继续时已有的复核执行。');
       assert(!this.store.all<Review>('reviews').some(r=>r.artifactId===artifact.id&&r.profileId===input.profileId),'REVIEW_EXISTS','This reviewer has already reviewed or explicitly skipped this artifact.');
       assert(!this.taskRuns(task.id).some(r=>r.flow===task.flow&&r.role==='review'&&r.profileId===input.profileId),'FLOW_LIMIT','Reviewer already has an execution in this flow.');
       assert(this.taskRuns(task.id).filter(r=>r.flow===task.flow&&r.role==='review').length<2,'FLOW_LIMIT','Review limit reached.');
@@ -224,14 +225,25 @@ export class Core {
   }
   recover(): number {
     return this.store.transaction(()=>{
-      const affected=this.store.all<Run>('runs').filter(r=>!terminal(r.status)&&r.status!=='queued'&&r.status!=='unverified');
-      for(const run of affected) {
+      let uncertain = 0;
+      for (const run of this.store.all<Run>('runs')) {
+        if (terminal(run.status) || run.status === 'unverified') continue;
+        if (run.status === 'queued') {
+          if (run.role !== 'review' || !run.artifactId || this.store.reviewInContinuationScope(run.artifactId, run.id)) continue;
+          if (this.isUnsentReview(run)) {
+            this.stopUnsentRun(run);
+            this.log(this.getTask(run.taskId), 'run.stopped', 'system', '该复核在继续成果后才入队，已确认未投递。', run.id);
+            this.refreshTask(run.taskId);
+            continue;
+          }
+        }
+        uncertain++;
         this.store.put('runs',{...run,status:'unverified',updatedAt:now()});this.commandStatus(run.id,'unverified');
         const task=this.getTask(run.taskId);this.bump(task,{frozen:true,freezeReason:task.freezeReason??'recovery',status:'blocked'});
         this.log(this.getTask(run.taskId),'run.recovery_required','system','Service restarted. Original execution must be inspected; dispatch will not be repeated.',run.id);
       }
       this.store.expireUnverifiedRequests();
-      return affected.length;
+      return uncertain;
     });
   }
   reconcileRun(input:{runId:string;status:'running'|'waiting_user'|'succeeded'|'failed'|'stopped';evidence:string;nativeSessionId?:string;nativeTurnId?:string}):Run {
@@ -270,6 +282,10 @@ export class Core {
       if (task.artifactId !== artifact.id || task.frozen || task.cancelRequested
           || ['completed', 'cancelled'].includes(task.status) || writer.status !== 'succeeded'
           || writer.flow !== task.flow || writer.ownerGeneration !== task.ownerGeneration) return;
+      if (!this.store.reviewInContinuationScope(artifact.id)) {
+        this.refreshTask(task.id);
+        return;
+      }
 
       const runs = this.taskRuns(task.id).filter(run => run.role === 'review' && run.flow === task.flow);
       const reviews = this.store.all<Review>('reviews').filter(review => review.artifactId === artifact.id);
@@ -324,10 +340,7 @@ export class Core {
       assert(task.artifactId===input.artifactId&&task.reviewerIds.includes(input.profileId)&&!task.frozen,'STALE_ARTIFACT','Review is not current.');
       const active = this.taskRuns(task.id).find(run => run.profileId === input.profileId && run.flow === task.flow && !terminal(run.status));
       if (active) {
-        const commands = this.store.forRun<Command>('commands', active.id);
-        assert(active.role === 'review' && active.artifactId === input.artifactId && active.ownerGeneration === task.ownerGeneration
-          && active.status === 'queued' && !active.nativeSessionId && !active.nativeTurnId && commands.length === 1
-          && commands[0].kind === 'enqueue_review' && commands[0].status === 'pending',
+        assert(active.artifactId === input.artifactId && active.ownerGeneration === task.ownerGeneration && this.isUnsentReview(active),
           'RUN_ACTIVE', 'Only a review confirmed unsent can be skipped before it ends.');
         this.stopUnsentRun(active);
       }
@@ -456,6 +469,11 @@ export class Core {
     if (run.status === 'waiting_user' && !this.store.hasPendingRequest(run.id)) {
       this.store.put('runs', { ...run, status: 'running', updatedAt: now() });
     }
+  }
+  private isUnsentReview(run: Run): boolean {
+    if (run.role !== 'review' || run.status !== 'queued' || run.nativeSessionId || run.nativeTurnId) return false;
+    const commands = this.store.forRun<Command>('commands', run.id);
+    return commands.length === 1 && commands[0].kind === 'enqueue_review' && commands[0].status === 'pending';
   }
   private stopUnsentRun(run: Run): void {
     this.store.put('runs', { ...run, status: 'stopped', evidence: 'Cancelled before dispatch; no native operation was sent.', updatedAt: now() });

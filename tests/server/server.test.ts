@@ -190,7 +190,7 @@ test('continue-artifact verifies the legacy freeze and resumes the original sibl
 test('continue-artifact only resumes existing runs and accepts no user-supplied verdict', async () => {
   const sent: string[] = [];
   const runtime: RuntimeAdapter = { supports: () => true, async submit(run) {
-    sent.push(run.id); return { status: 'succeeded', evidence: 'Unexpected dispatch.' };
+    sent.push(run.id); return { status: 'succeeded', evidence: 'Fixture exit.', review: { verdict: 'pass', text: 'Checked.' } };
   }, async cancel() {} };
   const f = await fixture({ 'deepseek-harness': runtime, antigravity: runtime });
   try {
@@ -212,6 +212,108 @@ test('continue-artifact only resumes existing runs and accepts no user-supplied 
     assert.deepEqual(sent, []);
     assert.equal(after.tasks[0].frozen, false);
     assert.equal(after.events.some(e => e.text === verdict.text), false);
+
+    await f.app.close();
+    const reopened = await buildServer({ dataDir: f.dataDir, probe: async () => [], runtimes: { codex: runtime, 'deepseek-harness': runtime, antigravity: runtime } });
+    try {
+      const headers = await pairHeaders(reopened);
+      const assertScope = async () => {
+        await reopened.scheduler.idle();
+        const state = reopened.core.snapshot();
+        assert.deepEqual(state.runs.map(run => run.id), after.runs.map(run => run.id));
+        assert.deepEqual(state.commands, after.commands);
+        assert.deepEqual(sent, []);
+      };
+      await assertScope();
+      const sibling = task.reviewerIds[1];
+      for (const enabled of [true, false, true]) {
+        const profile = reopened.core.getProfile(sibling);
+        const saved = await reopened.app.inject({ method: 'POST', url: '/api/profiles', headers,
+          payload: { id: sibling, expectedVersion: profile.version, role: profile.role, provider: profile.provider, name: 'Edited sibling', enabled } });
+        assert.equal(saved.statusCode, 200);
+        await assertScope();
+      }
+      // Reconciliation asks the scheduler to restore this task even without a profile filter.
+      await reopened.scheduler.restoreReviews({ taskId: task.id });
+      reopened.scheduler.kick();
+      await assertScope();
+
+      const next = reopened.core.reworkTask({ taskId: task.id, expectedVersion: reopened.core.getTask(task.id).version, requestId: 'new-flow' });
+      const started = await reopened.app.inject({ method: 'POST', url: `/api/tasks/${task.id}/start`, headers,
+        payload: { version: next.version, requestId: 'start-new-flow' } });
+      assert.equal(started.statusCode, 200);
+      await reopened.scheduler.idle();
+      const nextRuns = reopened.core.snapshot().runs.filter(run => run.flow === next.flow);
+      assert.deepEqual(nextRuns.map(run => run.profileId), [task.ownerId, ...task.reviewerIds]);
+      assert.deepEqual(sent, nextRuns.map(run => run.id));
+    } finally { await reopened.app.close(); }
+  } finally { await f.cleanup(); }
+});
+
+test('an original queued sibling survives restart and manual reconciliation after continuation', async () => {
+  const f = await fixture();
+  const sent: string[] = [];
+  const runtime: RuntimeAdapter = { supports: () => true, async submit(run) {
+    sent.push(run.id); return { status: 'unverified', evidence: 'Fixture disconnected.' };
+  }, async cancel() {} };
+  try {
+    const { task, artifact, reviewRuns } = await legacyVerdictFreeze(f);
+    f.core.setPaused(true);
+    assert.equal((await f.post(`/api/tasks/${task.id}/continue-artifact`, {
+      requestId: 'continue', version: task.version, artifactId: artifact.id,
+    })).statusCode, 200);
+    const before = f.core.snapshot();
+    await f.app.close();
+    const server = await buildServer({ dataDir: f.dataDir, probe: async () => [], runtimes: { 'deepseek-harness': runtime, antigravity: runtime } });
+    try {
+      const headers = await pairHeaders(server);
+      const sibling = reviewRuns[1];
+      assert.equal(server.core.getRun(sibling.id).status, 'queued');
+      await server.app.inject({ method: 'POST', url: '/api/control/pause', headers, payload: { paused: false } });
+      await server.scheduler.idle();
+      assert.equal(server.core.getRun(sibling.id).status, 'unverified');
+      const reconciled = await server.app.inject({ method: 'POST', url: `/api/runs/${sibling.id}/reconcile`, headers,
+        payload: { status: 'stopped', evidence: '确认原生进程已结束' } });
+      assert.equal(reconciled.statusCode, 200);
+      await server.scheduler.idle();
+      const after = server.core.snapshot();
+      assert.deepEqual(after.runs.map(run => run.id), before.runs.map(run => run.id));
+      assert.deepEqual(after.commands.map(command => command.id), before.commands.map(command => command.id));
+      assert.deepEqual(sent, [sibling.id]);
+      assert.deepEqual(server.core.getRun(reviewRuns[0].id), before.runs.find(run => run.id === reviewRuns[0].id));
+    } finally { await server.app.close(); }
+  } finally { await f.cleanup(); }
+});
+
+test('restart retires an unsent review queued after a previously recorded continuation', async () => {
+  const f = await fixture();
+  const sent: string[] = [];
+  const runtime: RuntimeAdapter = { supports: () => true, async submit(run) {
+    sent.push(run.id); return { status: 'succeeded', evidence: 'Fixture exit.' };
+  }, async cancel() {} };
+  try {
+    const { task, artifact, reviewRuns } = await legacyVerdictFreeze(f);
+    f.core.setPaused(true);
+    assert.equal((await f.post(`/api/tasks/${task.id}/continue-artifact`, {
+      requestId: 'continue', version: task.version, artifactId: artifact.id,
+    })).statusCode, 200);
+    // Earlier v0.2.1 builds could create a sibling while paused, after the continue decision.
+    const late = reviewRuns[1];
+    const queued = f.core.eventsAfter(0).find(e => e.runId === late.id && e.type === 'run.queued')!;
+    const db = new Store(join(f.dataDir, 'workbench.sqlite'));
+    try { db.db.prepare('UPDATE events SET seq=(SELECT MAX(seq) + 1 FROM events) WHERE id=?').run(queued.id); }
+    finally { db.close(); }
+    await f.app.close();
+    const server = await buildServer({ dataDir: f.dataDir, probe: async () => [], runtimes: { antigravity: runtime } });
+    try {
+      const headers = await pairHeaders(server);
+      await server.app.inject({ method: 'POST', url: '/api/control/pause', headers, payload: { paused: false } });
+      await server.scheduler.idle();
+      assert.deepEqual(sent, []);
+      assert.equal(server.core.getRun(late.id).status, 'stopped');
+      assert.equal(server.core.snapshot().commands.find(c => c.runId === late.id)?.status, 'cancelled');
+      assert.equal(server.core.getRun(reviewRuns[0].id).evidence, 'Verified process exit.');
+    } finally { await server.app.close(); }
   } finally { await f.cleanup(); }
 });
 

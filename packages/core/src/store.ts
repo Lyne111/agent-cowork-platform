@@ -35,6 +35,7 @@ export class Store {
         CREATE UNIQUE INDEX IF NOT EXISTS one_writer_per_workspace ON runs(workspace) WHERE role='implement' AND status NOT IN ('succeeded','failed','stopped');
         CREATE TABLE IF NOT EXISTS commands (id TEXT PRIMARY KEY, task_id TEXT REFERENCES tasks(id), run_id TEXT REFERENCES runs(id), status TEXT NOT NULL, data TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS events (seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE, task_id TEXT NOT NULL REFERENCES tasks(id), run_id TEXT REFERENCES runs(id), data TEXT NOT NULL);
+        CREATE INDEX IF NOT EXISTS events_by_run ON events(run_id, seq);
         CREATE TABLE IF NOT EXISTS artifacts (id TEXT PRIMARY KEY, task_id TEXT NOT NULL REFERENCES tasks(id), run_id TEXT NOT NULL UNIQUE REFERENCES runs(id), version INTEGER NOT NULL, data TEXT NOT NULL, UNIQUE(task_id,version));
         CREATE TABLE IF NOT EXISTS reviews (id TEXT PRIMARY KEY, task_id TEXT NOT NULL REFERENCES tasks(id), run_id TEXT UNIQUE REFERENCES runs(id), artifact_id TEXT NOT NULL REFERENCES artifacts(id), profile_id TEXT NOT NULL REFERENCES profiles(id), data TEXT NOT NULL, UNIQUE(artifact_id,profile_id));
         CREATE TABLE IF NOT EXISTS approvals (id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES runs(id), native_id TEXT NOT NULL, data TEXT NOT NULL, UNIQUE(run_id,native_id));
@@ -90,6 +91,20 @@ export class Store {
   taskEvents(taskId: string): Event[] {
     const rows = this.db.prepare('SELECT seq,data FROM events WHERE task_id=? ORDER BY seq').all(taskId) as { seq: number; data: string }[];
     return rows.map(row => ({ ...JSON.parse(row.data), seq: row.seq } as Event));
+  }
+  /** Each artifact has one writer. Its durable user decision closes the queue at that event sequence. */
+  reviewInContinuationScope(artifactId: string, runId?: string): boolean {
+    const decision = this.db.prepare(`
+      SELECT e.seq FROM artifacts a JOIN events e ON e.run_id=a.run_id AND e.task_id=a.task_id
+      WHERE a.id=? AND json_extract(e.data, '$.type')='task.artifact_continued'
+        AND json_extract(e.data, '$.source')='user' ORDER BY e.seq LIMIT 1
+    `).get(artifactId);
+    if (!decision) return true;
+    if (!runId) return false;
+    return !!this.db.prepare(`
+      SELECT 1 FROM events WHERE run_id=? AND seq<? AND json_extract(data, '$.type')='run.queued'
+        AND json_extract(data, '$.source')='system' LIMIT 1
+    `).get(runId, decision.seq);
   }
   hasPendingRequest(runId: string): boolean {
     return !!this.db.prepare(`
