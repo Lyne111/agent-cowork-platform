@@ -317,46 +317,48 @@ function SkipReviewBox({
       )}
       {expanded && draft && (
         <form onSubmit={submit}>
-          <p className="form-intro">
-            本次跳过将固定记录针对 <strong>成果 v{draft.artifactVersion ?? '?'}</strong>（任务 v{draft.version}
-            ）的决定
-            {queuedRun ? '。该复核仍在排队中、尚未发送给工具；确认跳过将同时结束该排队执行，' : '，'}
-            不会标记为复核通过，也不会自动验收成果。
-          </p>
-          {stale && (
-            <div className="callout warning" role="alert">
-              <div>
-                {artifactChanged
-                  ? `成果已更新为 v${artifactVersion ?? '?'}（任务 v${task.version}），此前针对成果 v${draft.artifactVersion ?? '?'} 的跳过决定已失效，请重新确认并填写原因。`
-                  : reviewerChanged
-                    ? '目标复核者已变更，原跳过决定已失效，请重新确认并填写原因。'
-                    : `任务版本已从 v${draft.version} 变更为 v${task.version}（成果 v${artifactVersion ?? '?'}），原跳过决定已失效，请重新确认并填写原因。`}
+          <fieldset className="form-fieldset" disabled={busy || submitting}>
+            <p className="form-intro">
+              本次跳过将固定记录针对 <strong>成果 v{draft.artifactVersion ?? '?'}</strong>（任务 v{draft.version}
+              ）的决定
+              {queuedRun ? '。该复核仍在排队中、尚未发送给工具；确认跳过将同时结束该排队执行，' : '，'}
+              不会标记为复核通过，也不会自动验收成果。
+            </p>
+            {stale && (
+              <div className="callout warning" role="alert">
+                <div>
+                  {artifactChanged
+                    ? `成果已更新为 v${artifactVersion ?? '?'}（任务 v${task.version}），此前针对成果 v${draft.artifactVersion ?? '?'} 的跳过决定已失效，请重新确认并填写原因。`
+                    : reviewerChanged
+                      ? '目标复核者已变更，原跳过决定已失效，请重新确认并填写原因。'
+                      : `任务版本已从 v${draft.version} 变更为 v${task.version}（成果 v${artifactVersion ?? '?'}），原跳过决定已失效，请重新确认并填写原因。`}
+                </div>
+                <div className="diff-guard-actions">
+                  <button type="button" className="button small subtle" onClick={reconfirmTarget}>
+                    {artifactChanged ? `按最新成果 v${artifactVersion ?? '?'} 重新填写` : '按最新任务状态重新填写'}
+                  </button>
+                </div>
               </div>
-              <div className="diff-guard-actions">
-                <button type="button" className="button small subtle" onClick={reconfirmTarget}>
-                  {artifactChanged ? `按最新成果 v${artifactVersion ?? '?'} 重新填写` : '按最新任务状态重新填写'}
-                </button>
-              </div>
-            </div>
-          )}
-          <Field label="跳过原因">
-            <textarea
-              rows={2}
-              required
-              disabled={busy || submitting || stale}
-              value={draft.reason}
-              onChange={(e) => setDraft((current) => (current ? { ...current, reason: e.target.value } : null))}
-              maxLength={2000}
-              placeholder="说明为何在缺少该复核意见的情况下继续进入验收，或建议改用「确认返工」。"
-            />
-          </Field>
-          <button
-            type="submit"
-            className="button small subtle"
-            disabled={busy || submitting || stale || !draft.reason.trim()}
-          >
-            确认跳过这位复核者
-          </button>
+            )}
+            <Field label="跳过原因">
+              <textarea
+                rows={2}
+                required
+                disabled={busy || submitting || stale}
+                value={draft.reason}
+                onChange={(e) => setDraft((current) => (current ? { ...current, reason: e.target.value } : null))}
+                maxLength={2000}
+                placeholder="说明为何在缺少该复核意见的情况下继续进入验收，或建议改用「确认返工」。"
+              />
+            </Field>
+            <button
+              type="submit"
+              className="button small subtle"
+              disabled={busy || submitting || stale || !draft.reason.trim()}
+            >
+              确认跳过这位复核者
+            </button>
+          </fieldset>
         </form>
       )}
     </div>
@@ -1330,60 +1332,62 @@ export function AcceptanceForm({
   }
   return (
     <form onSubmit={submit}>
-      <p className="form-intro">
-        你正在验收 <strong>{targetTask.title}</strong> 的成果 <strong>v{artifact?.version ?? '?'}</strong>
-        。如成果在打开此页面后发生变化，服务会拒绝过期的验收。
-      </p>
-      {stale && (
-        <div className="callout warning" role="alert">
-          <div>
-            任务版本或固定成果已更新，当前弹窗中的成果（v{artifact?.version ?? '?'}，任务 v{targetTask.version}
-            ）已过期。原验收意见已保留，请先查看最新成果后再重新确认。
+      <fieldset className="form-fieldset" disabled={busy || submitting}>
+        <p className="form-intro">
+          你正在验收 <strong>{targetTask.title}</strong> 的成果 <strong>v{artifact?.version ?? '?'}</strong>
+          。如成果在打开此页面后发生变化，服务会拒绝过期的验收。
+        </p>
+        {stale && (
+          <div className="callout warning" role="alert">
+            <div>
+              任务版本或固定成果已更新，当前弹窗中的成果（v{artifact?.version ?? '?'}，任务 v{targetTask.version}
+              ）已过期。原验收意见已保留，请先查看最新成果后再重新确认。
+            </div>
+            <div className="diff-guard-actions">
+              <button
+                type="button"
+                className="button small subtle"
+                disabled={busy || submitting || refreshingLatest}
+                onClick={() => void viewLatestArtifact()}
+              >
+                {refreshingLatest ? '正在刷新…' : '查看最新成果'}
+              </button>
+            </div>
           </div>
-          <div className="diff-guard-actions">
-            <button
-              type="button"
-              className="button small subtle"
-              disabled={busy || submitting || refreshingLatest}
-              onClick={() => void viewLatestArtifact()}
-            >
-              {refreshingLatest ? '正在刷新…' : '查看最新成果'}
-            </button>
+        )}
+        {!stale && notAwaiting && (
+          <div className="callout warning" role="alert">
+            当前任务状态已变更为「{taskLabels[targetTask.status]}」，不再处于该成果待验收阶段。
           </div>
+        )}
+        <div className="callout">
+          <strong>成果摘要</strong>
+          <p className="preserve-text">{artifact?.summary || '无摘要'}</p>
+          <small className="break-all">哈希：{artifact?.hash}</small>
         </div>
-      )}
-      {!stale && notAwaiting && (
-        <div className="callout warning" role="alert">
-          当前任务状态已变更为「{taskLabels[targetTask.status]}」，不再处于该成果待验收阶段。
+        <Field label="验收意见（可选）">
+          <textarea autoFocus rows={4} value={comment} onChange={(e) => setComment(e.target.value)} maxLength={16000} />
+        </Field>
+        <label className="check-row">
+          <input
+            type="checkbox"
+            required
+            disabled={stale || notAwaiting}
+            checked={confirmed}
+            onChange={(e) => setConfirmed(e.target.checked)}
+          />
+          我已检查对应成果、证据和复核意见，确认接受这一版
+        </label>
+        <div className="form-actions">
+          <button
+            type="submit"
+            className="button primary"
+            disabled={busy || submitting || refreshingLatest || stale || notAwaiting || !confirmed || !artifact}
+          >
+            确认通过验收
+          </button>
         </div>
-      )}
-      <div className="callout">
-        <strong>成果摘要</strong>
-        <p className="preserve-text">{artifact?.summary || '无摘要'}</p>
-        <small className="break-all">哈希：{artifact?.hash}</small>
-      </div>
-      <Field label="验收意见（可选）">
-        <textarea autoFocus rows={4} value={comment} onChange={(e) => setComment(e.target.value)} maxLength={16000} />
-      </Field>
-      <label className="check-row">
-        <input
-          type="checkbox"
-          required
-          disabled={stale || notAwaiting}
-          checked={confirmed}
-          onChange={(e) => setConfirmed(e.target.checked)}
-        />
-        我已检查对应成果、证据和复核意见，确认接受这一版
-      </label>
-      <div className="form-actions">
-        <button
-          type="submit"
-          className="button primary"
-          disabled={busy || submitting || refreshingLatest || stale || notAwaiting || !confirmed || !artifact}
-        >
-          确认通过验收
-        </button>
-      </div>
+      </fieldset>
     </form>
   );
 }
@@ -1430,25 +1434,27 @@ export function ContinueArtifactForm({
   }
   return (
     <form onSubmit={submit}>
-      <p className="form-intro">
-        正在核对任务 <strong>{task.title}</strong>（任务 v{task.version}）的当前成果{' '}
-        <strong>v{artifact?.version ?? '?'}</strong>
-        。服务端将重新验证当前流程、负责人代次、成果哈希与历史错误证据；核对通过后仅解除这一次错误冻结，保留其他复核者的已有执行，不影响主动停止造成的冻结。
-      </p>
-      <div className="callout">
-        <strong>成果摘要</strong>
-        <p className="preserve-text">{artifact?.summary || '无摘要'}</p>
-        <small className="break-all">哈希：{artifact?.hash || '未找到对应成果记录'}</small>
-      </div>
-      <label className="check-row">
-        <input type="checkbox" required checked={confirmed} onChange={(e) => setConfirmed(e.target.checked)} />
-        我已核对当前成果信息，确认解除此次错误冻结并继续处理
-      </label>
-      <div className="form-actions">
-        <button type="submit" className="button primary" disabled={busy || submitting || !confirmed || !artifact}>
-          确认核对并继续
-        </button>
-      </div>
+      <fieldset className="form-fieldset" disabled={busy || submitting}>
+        <p className="form-intro">
+          正在核对任务 <strong>{task.title}</strong>（任务 v{task.version}）的当前成果{' '}
+          <strong>v{artifact?.version ?? '?'}</strong>
+          。服务端将重新验证当前流程、负责人代次、成果哈希与历史错误证据；核对通过后仅解除这一次错误冻结，保留其他复核者的已有执行，不影响主动停止造成的冻结。
+        </p>
+        <div className="callout">
+          <strong>成果摘要</strong>
+          <p className="preserve-text">{artifact?.summary || '无摘要'}</p>
+          <small className="break-all">哈希：{artifact?.hash || '未找到对应成果记录'}</small>
+        </div>
+        <label className="check-row">
+          <input type="checkbox" required checked={confirmed} onChange={(e) => setConfirmed(e.target.checked)} />
+          我已核对当前成果信息，确认解除此次错误冻结并继续处理
+        </label>
+        <div className="form-actions">
+          <button type="submit" className="button primary" disabled={busy || submitting || !confirmed || !artifact}>
+            确认核对并继续
+          </button>
+        </div>
+      </fieldset>
     </form>
   );
 }

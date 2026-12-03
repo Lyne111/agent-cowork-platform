@@ -156,56 +156,58 @@ export function ProjectForm({ busy, mutate, done }: Common) {
   }
   return (
     <form onSubmit={submit}>
-      <p className="form-intro">选择本地服务所在电脑上的 Git 仓库。工作台会检查目录和已提交的基准版本。</p>
-      <Field label="项目名称">
-        <input
-          autoFocus
-          value={name}
-          onChange={(e) => setName(e.target.value)}
-          required
-          maxLength={120}
-          placeholder="例如：客户管理系统"
-        />
-      </Field>
-      <div className="field">
-        <label htmlFor={pathInputId}>仓库绝对路径</label>
-        <div className="input-with-action">
+      <fieldset className="form-fieldset" disabled={busy || submitting}>
+        <p className="form-intro">选择本地服务所在电脑上的 Git 仓库。工作台会检查目录和已提交的基准版本。</p>
+        <Field label="项目名称">
           <input
-            id={pathInputId}
-            aria-describedby={`${pathInputId}-hint`}
-            value={path}
-            onChange={(e) => {
-              setDirError('');
-              setPath(stripWrappingQuotes(e.target.value));
-            }}
-            onBlur={() => setPath((prev) => stripWrappingQuotes(prev, true))}
+            autoFocus
+            value={name}
+            onChange={(e) => setName(e.target.value)}
             required
-            placeholder="C:\Projects\my-project"
-            autoComplete="off"
-            spellCheck={false}
+            maxLength={120}
+            placeholder="例如：客户管理系统"
           />
-          {canSelectDirectory && (
-            <button
-              type="button"
-              className="button subtle"
-              disabled={busy || pickingDir}
-              onClick={() => void handleSelectDirectory()}
-            >
-              {pickingDir ? '选择中…' : '选择文件夹'}
-            </button>
+        </Field>
+        <div className="field">
+          <label htmlFor={pathInputId}>仓库绝对路径</label>
+          <div className="input-with-action">
+            <input
+              id={pathInputId}
+              aria-describedby={`${pathInputId}-hint`}
+              value={path}
+              onChange={(e) => {
+                setDirError('');
+                setPath(stripWrappingQuotes(e.target.value));
+              }}
+              onBlur={() => setPath((prev) => stripWrappingQuotes(prev, true))}
+              required
+              placeholder="C:\Projects\my-project"
+              autoComplete="off"
+              spellCheck={false}
+            />
+            {canSelectDirectory && (
+              <button
+                type="button"
+                className="button subtle"
+                disabled={busy || pickingDir}
+                onClick={() => void handleSelectDirectory()}
+              >
+                {pickingDir ? '选择中…' : '选择文件夹'}
+              </button>
+            )}
+          </div>
+          <small id={`${pathInputId}-hint`}>
+            请输入运行本地服务的电脑上的 Git 仓库绝对路径，例如 C:\Projects\my-project（粘贴时会自动去除首尾成对引号）。
+          </small>
+          {dirError && (
+            <div className="inline-error" role="alert">
+              {dirError}
+            </div>
           )}
         </div>
-        <small id={`${pathInputId}-hint`}>
-          请输入运行本地服务的电脑上的 Git 仓库绝对路径，例如 C:\Projects\my-project（粘贴时会自动去除首尾成对引号）。
-        </small>
-        {dirError && (
-          <div className="inline-error" role="alert">
-            {dirError}
-          </div>
-        )}
-      </div>
-      <div className="callout">项目须已有 Git 提交。工作台会保留你的未提交修改；开始写任务前需要先处理这些修改。</div>
-      {actions(busy || submitting, '检查并添加项目')}
+        <div className="callout">项目须已有 Git 提交。工作台会保留你的未提交修改；开始写任务前需要先处理这些修改。</div>
+        {actions(busy || submitting, '检查并添加项目')}
+      </fieldset>
     </form>
   );
 }
@@ -253,62 +255,64 @@ export function ProfileForm({ state, busy, mutate, done, profile }: Common & { p
   }
   return (
     <form onSubmit={submit}>
-      <p className="form-intro">身份和职责可以复用。修改默认配置只影响后续执行，已开始的任务保留原来的版本。</p>
-      <Field label="角色名称">
-        <input
-          autoFocus
-          value={name}
-          onChange={(e) => setName(e.target.value)}
-          required
-          maxLength={100}
-          placeholder="例如：实现工程师"
-        />
-      </Field>
-      <div className="form-grid">
-        <Field label="职责">
-          <select value={role} onChange={(e) => setRole(e.target.value as RoleProfile['role'])}>
-            {Object.entries(roleLabels).map(([key, label]) => (
-              <option key={key} value={key}>
-                {label}
-              </option>
-            ))}
-          </select>
+      <fieldset className="form-fieldset" disabled={busy || submitting}>
+        <p className="form-intro">身份和职责可以复用。修改默认配置只影响后续执行，已开始的任务保留原来的版本。</p>
+        <Field label="角色名称">
+          <input
+            autoFocus
+            value={name}
+            onChange={(e) => setName(e.target.value)}
+            required
+            maxLength={100}
+            placeholder="例如：实现工程师"
+          />
         </Field>
-        <Field label="默认工具">
-          <select value={provider} onChange={(e) => setProvider(e.target.value as RoleProfile['provider'])}>
-            {Object.entries(providerLabels).map(([key, label]) => (
-              <option key={key} value={key}>
-                {label}
-              </option>
-            ))}
-          </select>
+        <div className="form-grid">
+          <Field label="职责">
+            <select value={role} onChange={(e) => setRole(e.target.value as RoleProfile['role'])}>
+              {Object.entries(roleLabels).map(([key, label]) => (
+                <option key={key} value={key}>
+                  {label}
+                </option>
+              ))}
+            </select>
+          </Field>
+          <Field label="默认工具">
+            <select value={provider} onChange={(e) => setProvider(e.target.value as RoleProfile['provider'])}>
+              {Object.entries(providerLabels).map(([key, label]) => (
+                <option key={key} value={key}>
+                  {label}
+                </option>
+              ))}
+            </select>
+          </Field>
+        </div>
+        <Field label="模型（可选）" hint="留空沿用工具配置。模型是否可用由工具实际能力决定。">
+          <input
+            value={model}
+            onChange={(e) => setModel(e.target.value)}
+            placeholder="沿用工具默认模型"
+            maxLength={100}
+          />
         </Field>
-      </div>
-      <Field label="模型（可选）" hint="留空沿用工具配置。模型是否可用由工具实际能力决定。">
-        <input
-          value={model}
-          onChange={(e) => setModel(e.target.value)}
-          placeholder="沿用工具默认模型"
-          maxLength={100}
-        />
-      </Field>
-      <Field label="职责边界与交付要求">
-        <textarea
-          rows={5}
-          value={instructions}
-          onChange={(e) => setInstructions(e.target.value)}
-          maxLength={16000}
-          placeholder="说明职责、交付清单与表达偏好。实际权限仍由工具配置落实。"
-        />
-      </Field>
-      <label className="check-row">
-        <input type="checkbox" checked={enabled} onChange={(e) => setEnabled(e.target.checked)} />
-        允许给该角色派发新执行
-      </label>
-      {!state.connections.find((connection) => connection.id === provider)?.dispatchReady && (
-        <div className="callout">该工具尚未通过真实执行验证。你可以先保存角色，接入完成后再派单。</div>
-      )}
-      {actions(busy || submitting, '保存角色档案')}
+        <Field label="职责边界与交付要求">
+          <textarea
+            rows={5}
+            value={instructions}
+            onChange={(e) => setInstructions(e.target.value)}
+            maxLength={16000}
+            placeholder="说明职责、交付清单与表达偏好。实际权限仍由工具配置落实。"
+          />
+        </Field>
+        <label className="check-row">
+          <input type="checkbox" checked={enabled} onChange={(e) => setEnabled(e.target.checked)} />
+          允许给该角色派发新执行
+        </label>
+        {!state.connections.find((connection) => connection.id === provider)?.dispatchReady && (
+          <div className="callout">该工具尚未通过真实执行验证。你可以先保存角色，接入完成后再派单。</div>
+        )}
+        {actions(busy || submitting, '保存角色档案')}
+      </fieldset>
     </form>
   );
 }
@@ -380,137 +384,139 @@ export function RuleForm({ state, busy, mutate, done, rule }: Common & { rule?: 
   }
   return (
     <form onSubmit={submit}>
-      <p className="form-intro">规则、经验和偏好须由你确认保存。导入文件会先填入下方草稿，已有执行不受修改影响。</p>
-      <div className="form-grid">
-        <Field label="作用层次">
-          <select
-            value={scope}
-            onChange={(e) => {
-              setScope(e.target.value as RuleRevision['scope']);
-              setConfirmed(false);
-            }}
-            disabled={!!rule}
-          >
-            {Object.entries(scopeLabels).map(([key, label]) => (
-              <option key={key} value={key}>
-                {label}
-              </option>
-            ))}
-          </select>
-        </Field>
-        <Field label="内容类型">
-          <select value={kind} onChange={(e) => setKind(e.target.value as RuleRevision['kind'])}>
-            {Object.entries(kindLabels).map(([key, label]) => (
-              <option key={key} value={key}>
-                {label}
-              </option>
-            ))}
-          </select>
-        </Field>
-      </div>
-      {scope !== 'global' && (
-        <Field
-          label={scope === 'role' ? '限制到项目' : '所属项目'}
-          hint={scope === 'role' ? '项目经验默认只用于原项目。跨项目共享请明确选择“所有项目”。' : undefined}
-        >
-          <select
-            value={projectId}
-            onChange={(e) => {
-              setProjectId(e.target.value);
-              setConfirmed(false);
-            }}
-            required={scope === 'project'}
-          >
-            <option value="">{scope === 'role' ? '所有项目（明确允许共享）' : '请选择项目'}</option>
-            {state.projects.map((project) => (
-              <option key={project.id} value={project.id}>
-                {project.name}
-              </option>
-            ))}
-          </select>
-        </Field>
-      )}
-      {scope === 'role' && (
-        <Field label="所属角色">
-          <select
-            value={profileId}
-            onChange={(e) => {
-              setProfileId(e.target.value);
-              setConfirmed(false);
-            }}
-            required
-          >
-            {state.profiles.map((profile) => (
-              <option key={profile.id} value={profile.id}>
-                {profile.name}
-              </option>
-            ))}
-          </select>
-        </Field>
-      )}
-      <Field label="规则内容">
-        <textarea
-          autoFocus
-          rows={7}
-          required
-          value={content}
-          onChange={(e) => {
-            setContent(e.target.value);
-            setConfirmed(false);
-          }}
-          maxLength={20000}
-          placeholder="例如：文档使用简体中文，结论必须附对应证据。"
-        />
-      </Field>
-      {rule && (
-        <details className="original-rule">
-          <summary>查看修改前的版本 v{rule.version}</summary>
-          <pre>{rule.content}</pre>
-        </details>
-      )}
-      {history.length > 0 && (
-        <Field label="从历史版本恢复内容" hint="仅填入草稿，确认后生成新版本，不覆盖旧记录。">
-          <select
-            defaultValue=""
-            onChange={(e) => {
-              const previous = history.find((item) => item.revisionId === e.target.value);
-              if (previous) {
-                setContent(previous.content);
-                setSource(`用户选择恢复 v${previous.version}；原来源：${previous.source}`);
+      <fieldset className="form-fieldset" disabled={busy || submitting}>
+        <p className="form-intro">规则、经验和偏好须由你确认保存。导入文件会先填入下方草稿，已有执行不受修改影响。</p>
+        <div className="form-grid">
+          <Field label="作用层次">
+            <select
+              value={scope}
+              onChange={(e) => {
+                setScope(e.target.value as RuleRevision['scope']);
                 setConfirmed(false);
-              }
-            }}
-          >
-            <option value="">选择历史版本…</option>
-            {history.map((previous) => (
-              <option key={previous.revisionId} value={previous.revisionId}>
-                v{previous.version} · {previous.source}
-              </option>
-            ))}
-          </select>
-        </Field>
-      )}
-      <Field label="来源">
-        <input value={source} onChange={(e) => setSource(e.target.value)} required maxLength={500} />
-      </Field>
-      <label className="import-file">
-        导入 Markdown 草稿
-        <input
-          type="file"
-          accept=".md,.markdown,text/markdown,text/plain"
-          onChange={(e) => void importFile(e.target.files?.[0])}
-        />
-      </label>
-      {importError && (
-        <div className="alert error" role="alert">
-          {importError}
+              }}
+              disabled={!!rule}
+            >
+              {Object.entries(scopeLabels).map(([key, label]) => (
+                <option key={key} value={key}>
+                  {label}
+                </option>
+              ))}
+            </select>
+          </Field>
+          <Field label="内容类型">
+            <select value={kind} onChange={(e) => setKind(e.target.value as RuleRevision['kind'])}>
+              {Object.entries(kindLabels).map(([key, label]) => (
+                <option key={key} value={key}>
+                  {label}
+                </option>
+              ))}
+            </select>
+          </Field>
         </div>
-      )}
-      <label className="check-row">
-        <input required type="checkbox" checked={confirmed} onChange={(e) => setConfirmed(e.target.checked)} />
-        我已检查内容与作用范围，确认将其保存为正式规则
-      </label>
-      {actions(busy || submitting, rule ? '确认保存新版本' : '确认保存规则', !confirmed)}
+        {scope !== 'global' && (
+          <Field
+            label={scope === 'role' ? '限制到项目' : '所属项目'}
+            hint={scope === 'role' ? '项目经验默认只用于原项目。跨项目共享请明确选择“所有项目”。' : undefined}
+          >
+            <select
+              value={projectId}
+              onChange={(e) => {
+                setProjectId(e.target.value);
+                setConfirmed(false);
+              }}
+              required={scope === 'project'}
+            >
+              <option value="">{scope === 'role' ? '所有项目（明确允许共享）' : '请选择项目'}</option>
+              {state.projects.map((project) => (
+                <option key={project.id} value={project.id}>
+                  {project.name}
+                </option>
+              ))}
+            </select>
+          </Field>
+        )}
+        {scope === 'role' && (
+          <Field label="所属角色">
+            <select
+              value={profileId}
+              onChange={(e) => {
+                setProfileId(e.target.value);
+                setConfirmed(false);
+              }}
+              required
+            >
+              {state.profiles.map((profile) => (
+                <option key={profile.id} value={profile.id}>
+                  {profile.name}
+                </option>
+              ))}
+            </select>
+          </Field>
+        )}
+        <Field label="规则内容">
+          <textarea
+            autoFocus
+            rows={7}
+            required
+            value={content}
+            onChange={(e) => {
+              setContent(e.target.value);
+              setConfirmed(false);
+            }}
+            maxLength={20000}
+            placeholder="例如：文档使用简体中文，结论必须附对应证据。"
+          />
+        </Field>
+        {rule && (
+          <details className="original-rule">
+            <summary>查看修改前的版本 v{rule.version}</summary>
+            <pre>{rule.content}</pre>
+          </details>
+        )}
+        {history.length > 0 && (
+          <Field label="从历史版本恢复内容" hint="仅填入草稿，确认后生成新版本，不覆盖旧记录。">
+            <select
+              defaultValue=""
+              onChange={(e) => {
+                const previous = history.find((item) => item.revisionId === e.target.value);
+                if (previous) {
+                  setContent(previous.content);
+                  setSource(`用户选择恢复 v${previous.version}；原来源：${previous.source}`);
+                  setConfirmed(false);
+                }
+              }}
+            >
+              <option value="">选择历史版本…</option>
+              {history.map((previous) => (
+                <option key={previous.revisionId} value={previous.revisionId}>
+                  v{previous.version} · {previous.source}
+                </option>
+              ))}
+            </select>
+          </Field>
+        )}
+        <Field label="来源">
+          <input value={source} onChange={(e) => setSource(e.target.value)} required maxLength={500} />
+        </Field>
+        <label className="import-file">
+          导入 Markdown 草稿
+          <input
+            type="file"
+            accept=".md,.markdown,text/markdown,text/plain"
+            onChange={(e) => void importFile(e.target.files?.[0])}
+          />
+        </label>
+        {importError && (
+          <div className="alert error" role="alert">
+            {importError}
+          </div>
+        )}
+        <label className="check-row">
+          <input required type="checkbox" checked={confirmed} onChange={(e) => setConfirmed(e.target.checked)} />
+          我已检查内容与作用范围，确认将其保存为正式规则
+        </label>
+        {actions(busy || submitting, rule ? '确认保存新版本' : '确认保存规则', !confirmed)}
+      </fieldset>
     </form>
   );
 }
@@ -551,94 +557,96 @@ export function TaskForm({ state, busy, mutate, done }: Common) {
   }
   return (
     <form onSubmit={submit}>
-      <Field label="所属项目">
-        <select value={projectId} onChange={(e) => setProjectId(e.target.value)} required>
-          <option value="">请选择项目</option>
-          {state.projects.map((project) => (
-            <option key={project.id} value={project.id}>
-              {project.name}
-            </option>
-          ))}
-        </select>
-      </Field>
-      <Field label="任务标题">
-        <input
-          autoFocus
-          value={title}
-          onChange={(e) => setTitle(e.target.value)}
-          required
-          maxLength={160}
-          placeholder="例如：增加 CSV 导出功能"
-        />
-      </Field>
-      <Field label="目标">
-        <textarea
-          rows={3}
-          value={goal}
-          onChange={(e) => setGoal(e.target.value)}
-          required
-          maxLength={16000}
-          placeholder="希望完成什么？请说明范围和必要背景。"
-        />
-      </Field>
-      <Field label="验收条件">
-        <textarea
-          rows={3}
-          value={criteria}
-          onChange={(e) => setCriteria(e.target.value)}
-          required
-          maxLength={16000}
-          placeholder="例如：中文不乱码；筛选条件生效；附上测试命令与结果。"
-        />
-      </Field>
-      <Field label="实现负责人">
-        <select
-          value={ownerId}
-          onChange={(e) => {
-            setOwnerId(e.target.value);
-            setReviewerIds(reviewerIds.filter((id) => id !== e.target.value));
-          }}
-          required
-        >
-          <option value="">请选择角色</option>
-          {state.profiles
-            .filter((profile) => profile.enabled && profile.role === 'implementer')
-            .map((profile) => (
-              <option key={profile.id} value={profile.id}>
-                {profile.name} · {providerLabels[profile.provider]}
+      <fieldset className="form-fieldset" disabled={busy || submitting}>
+        <Field label="所属项目">
+          <select value={projectId} onChange={(e) => setProjectId(e.target.value)} required>
+            <option value="">请选择项目</option>
+            {state.projects.map((project) => (
+              <option key={project.id} value={project.id}>
+                {project.name}
               </option>
             ))}
-        </select>
-      </Field>
-      <fieldset className="reviewer-field">
-        <legend>
-          复核者 <span>可选，最多两位</span>
-        </legend>
-        {state.profiles
-          .filter((profile) => profile.enabled && profile.id !== ownerId && profile.role !== 'implementer')
-          .map((profile) => (
-            <label key={profile.id} className="check-row">
-              <input
-                type="checkbox"
-                checked={reviewerIds.includes(profile.id)}
-                disabled={!reviewerIds.includes(profile.id) && reviewerIds.length >= 2}
-                onChange={(e) =>
-                  setReviewerIds(
-                    e.target.checked ? [...reviewerIds, profile.id] : reviewerIds.filter((id) => id !== profile.id),
-                  )
-                }
-              />
-              <span>
-                {profile.name}
-                <small>{providerLabels[profile.provider]}</small>
-              </span>
-            </label>
-          ))}
+          </select>
+        </Field>
+        <Field label="任务标题">
+          <input
+            autoFocus
+            value={title}
+            onChange={(e) => setTitle(e.target.value)}
+            required
+            maxLength={160}
+            placeholder="例如：增加 CSV 导出功能"
+          />
+        </Field>
+        <Field label="目标">
+          <textarea
+            rows={3}
+            value={goal}
+            onChange={(e) => setGoal(e.target.value)}
+            required
+            maxLength={16000}
+            placeholder="希望完成什么？请说明范围和必要背景。"
+          />
+        </Field>
+        <Field label="验收条件">
+          <textarea
+            rows={3}
+            value={criteria}
+            onChange={(e) => setCriteria(e.target.value)}
+            required
+            maxLength={16000}
+            placeholder="例如：中文不乱码；筛选条件生效；附上测试命令与结果。"
+          />
+        </Field>
+        <Field label="实现负责人">
+          <select
+            value={ownerId}
+            onChange={(e) => {
+              setOwnerId(e.target.value);
+              setReviewerIds(reviewerIds.filter((id) => id !== e.target.value));
+            }}
+            required
+          >
+            <option value="">请选择角色</option>
+            {state.profiles
+              .filter((profile) => profile.enabled && profile.role === 'implementer')
+              .map((profile) => (
+                <option key={profile.id} value={profile.id}>
+                  {profile.name} · {providerLabels[profile.provider]}
+                </option>
+              ))}
+          </select>
+        </Field>
+        <fieldset className="reviewer-field">
+          <legend>
+            复核者 <span>可选，最多两位</span>
+          </legend>
+          {state.profiles
+            .filter((profile) => profile.enabled && profile.id !== ownerId && profile.role !== 'implementer')
+            .map((profile) => (
+              <label key={profile.id} className="check-row">
+                <input
+                  type="checkbox"
+                  checked={reviewerIds.includes(profile.id)}
+                  disabled={!reviewerIds.includes(profile.id) && reviewerIds.length >= 2}
+                  onChange={(e) =>
+                    setReviewerIds(
+                      e.target.checked ? [...reviewerIds, profile.id] : reviewerIds.filter((id) => id !== profile.id),
+                    )
+                  }
+                />
+                <span>
+                  {profile.name}
+                  <small>{providerLabels[profile.provider]}</small>
+                </span>
+              </label>
+            ))}
+        </fieldset>
+        <div className="callout">
+          创建任务仅保存计划。启动时会检查目录、角色和工具能力；流程最多包含一次实现与两次复核。
+        </div>
+        {actions(busy || submitting, '创建任务')}
       </fieldset>
-      <div className="callout">
-        创建任务仅保存计划。启动时会检查目录、角色和工具能力；流程最多包含一次实现与两次复核。
-      </div>
-      {actions(busy || submitting, '创建任务')}
     </form>
   );
 }
@@ -674,28 +682,37 @@ export function ReworkForm({ state, task, busy, mutate, done }: Common & { task:
   }
   return (
     <form onSubmit={submit}>
-      <p className="form-intro">确认后建立新一轮工作。旧成果与复核保留为历史，无法确认停止的执行必须先核实。</p>
-      <Field label="本轮实现负责人">
-        <select required value={ownerId} onChange={(e) => setOwnerId(e.target.value)}>
-          <option value="">请选择启用的实现者</option>
-          {state.profiles
-            .filter(
-              (profile) => profile.enabled && profile.role === 'implementer' && !task.reviewerIds.includes(profile.id),
-            )
-            .map((profile) => (
-              <option key={profile.id} value={profile.id}>
-                {profile.name} · {providerLabels[profile.provider]}
-              </option>
-            ))}
-        </select>
-      </Field>
-      <Field label="本轮目标">
-        <textarea rows={5} required value={goal} onChange={(e) => setGoal(e.target.value)} maxLength={16000} />
-      </Field>
-      <Field label="本轮验收条件">
-        <textarea rows={4} required value={criteria} onChange={(e) => setCriteria(e.target.value)} maxLength={16000} />
-      </Field>
-      {actions(busy || submitting, '确认新一轮要求')}
+      <fieldset className="form-fieldset" disabled={busy || submitting}>
+        <p className="form-intro">确认后建立新一轮工作。旧成果与复核保留为历史，无法确认停止的执行必须先核实。</p>
+        <Field label="本轮实现负责人">
+          <select required value={ownerId} onChange={(e) => setOwnerId(e.target.value)}>
+            <option value="">请选择启用的实现者</option>
+            {state.profiles
+              .filter(
+                (profile) =>
+                  profile.enabled && profile.role === 'implementer' && !task.reviewerIds.includes(profile.id),
+              )
+              .map((profile) => (
+                <option key={profile.id} value={profile.id}>
+                  {profile.name} · {providerLabels[profile.provider]}
+                </option>
+              ))}
+          </select>
+        </Field>
+        <Field label="本轮目标">
+          <textarea rows={5} required value={goal} onChange={(e) => setGoal(e.target.value)} maxLength={16000} />
+        </Field>
+        <Field label="本轮验收条件">
+          <textarea
+            rows={4}
+            required
+            value={criteria}
+            onChange={(e) => setCriteria(e.target.value)}
+            maxLength={16000}
+          />
+        </Field>
+        {actions(busy || submitting, '确认新一轮要求')}
+      </fieldset>
     </form>
   );
 }
