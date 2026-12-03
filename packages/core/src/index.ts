@@ -10,6 +10,8 @@ export { DomainError } from './guards.js';
 export type * from '../../protocol/src/index.js';
 const now = () => new Date().toISOString();
 const id = () => randomUUID();
+const reviewExitId = (runId: string) => `review-exit:${runId}`;
+const missingVerdictId = (runId: string) => `review-missing:${runId}`;
 const providers: Provider[] = ['codex','antigravity','deepseek-harness'];
 type ContinueArtifactInput = { requestId: string; taskId: string; expectedVersion: number; artifactId: string };
 type VerifiedArtifact = { runId: string; baseCommit: string; artifactHash: string };
@@ -260,9 +262,16 @@ export class Core {
     });
   }
   recover(): number {
-    return this.store.transaction(()=>{
+    const missingVerdicts: Run[] = [];
+    const uncertain = this.store.transaction(()=>{
       let uncertain = 0;
       for (const run of this.store.all<Run>('runs')) {
+        // A fallback exit may have committed just before a failed diagnostic or a restart.
+        if (run.role === 'review' && run.status === 'succeeded' && this.store.eventById(reviewExitId(run.id))) {
+          const task = this.getTask(run.taskId);
+          if (task.artifactId === run.artifactId && !['completed', 'cancelled'].includes(task.status)
+              && (task.status === 'running' || !this.store.eventById(missingVerdictId(run.id)))) missingVerdicts.push(run);
+        }
         if (terminal(run.status) || run.status === 'unverified') continue;
         if (run.status === 'queued') {
           if (run.role !== 'review' || !run.artifactId || this.store.reviewInContinuationScope(run.artifactId, run.id)) continue;
@@ -281,6 +290,8 @@ export class Core {
       this.store.expireUnverifiedRequests();
       return uncertain;
     });
+    for (const run of missingVerdicts) this.finishMissingReview(run);
+    return uncertain;
   }
   reconcileRun(input:{runId:string;status:'running'|'waiting_user'|'succeeded'|'failed'|'stopped';evidence:string;nativeSessionId?:string;nativeTurnId?:string}):Run {
     return this.store.transaction(()=>{
@@ -335,40 +346,67 @@ export class Core {
     });
   }
   recordSuccessfulReview(runId: string, receipt: SuccessfulReviewReceipt): Event {
+    assert(this.getRun(runId).role === 'review', 'INVALID_ROLE', 'Only a review execution can return a review receipt.', 400);
     const input: RunEventInput = { id: id(), runId, type: 'run.succeeded', source: 'tool', text: receipt.summary || receipt.evidence,
       status: 'succeeded', evidence: receipt.evidence, usage: receipt.usage };
     let reason = '复核执行没有返回有效意见。';
-    if (receipt.review) {
-      try { return this.commitReviewReceipt(input, { opinion: receipt.review }); }
-      catch (error) { reason = error instanceof Error ? error.message : '保存复核意见失败。'; }
+    const opinion = receipt.review;
+    if (opinion) {
+      try {
+        return this.store.transaction(() => {
+          const { event } = this.applyRunEvent(input);
+          const run = this.getRun(runId);
+          const task = this.pendingReviewTask(run);
+          if (task) {
+            assert(run.artifactId, 'INVALID_REVIEW', '复核执行缺少对应成果。');
+            this.saveReview({ runId, artifactId: run.artifactId, verdict: opinion.verdict, text: opinion.text });
+            this.refreshTask(task.id);
+          }
+          return event;
+        });
+      } catch (error) { reason = error instanceof Error ? error.message : '保存复核意见失败。'; }
     }
-    // A failed verdict write can roll back the entire SQLite transaction. Commit the verified exit independently.
-    return this.commitReviewReceipt(input, { reason });
-  }
-  private commitReviewReceipt(input: RunEventInput, outcome: { opinion: ReviewOpinion } | { reason: string }): Event {
-    return this.store.transaction(() => {
-      const { event, updated } = this.applyRunEvent(input);
-      const run = this.getRun(input.runId);
-      const task = this.getTask(run.taskId);
-      assert(run.role === 'review', 'INVALID_ROLE', 'Only a review execution can return a review receipt.', 400);
-      if (run.status !== 'succeeded' || run.flow !== task.flow || run.ownerGeneration !== task.ownerGeneration
-          || ['completed', 'cancelled'].includes(task.status)) return event;
-      if (task.cancelRequested) {
-        this.refreshTask(task.id);
-        if (this.getTask(task.id).status === 'cancelled') return event;
-      }
-      if (!updated && this.store.forTask<Review>('reviews', task.id)
-        .some(review => review.artifactId === run.artifactId && review.profileId === run.profileId)) return event;
-
-      if ('opinion' in outcome) {
-        assert(run.artifactId, 'INVALID_REVIEW', '复核执行缺少对应成果。');
-        this.saveReview({ runId: run.id, artifactId: run.artifactId, verdict: outcome.opinion.verdict, text: outcome.opinion.text });
-      } else {
-        this.log(task, 'review.missing_verdict', 'tool', `复核已结束，未保存有效意见。${outcome.reason}`, run.id);
-      }
-      this.refreshTask(task.id);
-      return event;
+    // This commit must fit even if the verdict, its diagnostic, or the task update cannot.
+    const exit = { ...input, id: reviewExitId(runId) };
+    const { event } = this.store.transaction(() => {
+      const previous = this.store.eventById(exit.id);
+      // Replays reuse the exit. A different late receipt remains a distinct audit event.
+      return this.applyRunEvent(previous && previous.payloadHash !== hash(exit) ? input : exit);
     });
+    this.finishMissingReview(this.getRun(runId), reason);
+    return event;
+  }
+  private pendingReviewTask(run: Run): Task | undefined {
+    const task = this.getTask(run.taskId);
+    if (run.status !== 'succeeded' || run.flow !== task.flow || run.ownerGeneration !== task.ownerGeneration
+        || ['completed', 'cancelled'].includes(task.status)) return;
+    if (task.cancelRequested) {
+      this.refreshTask(task.id);
+      if (this.getTask(task.id).status === 'cancelled') return;
+    }
+    const decided = this.store.forTask<Review>('reviews', task.id).some(review => review.artifactId === run.artifactId && review.profileId === run.profileId);
+    return decided ? undefined : task;
+  }
+  private finishMissingReview(run: Run, reason?: string): void {
+    this.tryReviewUpdate(() => {
+      const task = this.pendingReviewTask(run);
+      const diagnostic = missingVerdictId(run.id);
+      if (task && !this.store.eventById(diagnostic)) {
+        this.log(task, 'review.missing_verdict', reason === undefined ? 'system' : 'tool',
+          reason === undefined ? '服务恢复时已核对原执行的成功退出记录，当前成果仍缺少该执行的复核意见。' : `复核已结束，未保存有效意见。${reason}`, run.id, diagnostic);
+      }
+    });
+    this.tryReviewUpdate(() => {
+      const task = this.getTask(run.taskId);
+      if (run.status === 'succeeded' && run.flow === task.flow && run.ownerGeneration === task.ownerGeneration) this.refreshTask(task.id);
+    });
+  }
+  private tryReviewUpdate(update: () => void): void {
+    try { this.store.transaction(update); }
+    catch (error) {
+      // Only post-commit SQLite writes can be deferred. Recovery can derive them from the exit.
+      if (!(error instanceof Error && 'code' in error && error.code === 'ERR_SQLITE_ERROR')) throw error;
+    }
   }
   /** Only the trusted runtime's verdict for this run belongs in review.saved. */
   addReview(input: ReviewInput): Review {

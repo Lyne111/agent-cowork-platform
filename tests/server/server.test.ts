@@ -7,7 +7,7 @@ import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { buildServer } from '../../apps/server/src/index.js';
-import { Scheduler, type RuntimeAdapter } from '../../apps/server/src/scheduler.js';
+import { Scheduler, type RuntimeAdapter, type RuntimeResult } from '../../apps/server/src/scheduler.js';
 import { Store } from '../../packages/core/src/store.js';
 import { captureArtifact, verifyArtifact } from '../../packages/workspace/src/index.js';
 import { legacyHandoff, legacyVerdictFreeze } from './legacy-review-fixture.js';
@@ -141,26 +141,32 @@ test('continue-artifact verifies the legacy freeze and resumes the original sibl
   } finally { await f.cleanup(); }
 });
 
+async function heldReviewFixture(result: RuntimeResult) {
+  let entered!: () => void;
+  let release!: () => void;
+  const started = new Promise<void>(resolve => { entered = resolve; });
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const sent: string[] = [];
+  const runtime: RuntimeAdapter = { supports: () => true, async submit(run, events) {
+    sent.push(run.id);
+    events.accepted('peer-session', 'peer-turn');
+    entered();
+    await gate;
+    return result;
+  }, async cancel() {} };
+  const runtimes = { 'deepseek-harness': runtime, antigravity: runtime };
+  return { f: await fixture(runtimes), runtimes, started, release, sent };
+}
+
 for (const scenario of ['valid after first skip', 'valid with first reviewer outstanding', 'missing verdict', 'empty verdict text', 'verdict write fails', 'verdict aborts transaction'] as const) {
   test(`continued review receipt records the final outstanding decisions: ${scenario}`, async () => {
     const valid = scenario.startsWith('valid');
     const skipFirst = scenario !== 'valid with first reviewer outstanding';
-    let entered!: () => void;
-    let release!: () => void;
-    const started = new Promise<void>(resolve => { entered = resolve; });
-    const gate = new Promise<void>(resolve => { release = resolve; });
-    const sent: string[] = [];
     const usage = { outputTokens: 7, source: 'peer fixture', complete: true };
-    const runtime: RuntimeAdapter = { supports: () => true, async submit(run, events) {
-      sent.push(run.id);
-      events.accepted();
-      entered();
-      await gate;
-      return { status: 'succeeded', evidence: 'Peer process exited successfully.', summary: 'Peer finished.', usage,
-        review: scenario === 'missing verdict' ? undefined : { verdict: 'pass', text: scenario === 'empty verdict text' ? ' ' : 'Reviewed by the peer.' } };
-    }, async cancel() {} };
-    const runtimes = { 'deepseek-harness': runtime, antigravity: runtime };
-    const f = await fixture(runtimes);
+    const { f, runtimes, started, release, sent } = await heldReviewFixture({
+      status: 'succeeded', evidence: 'Peer process exited successfully.', summary: 'Peer finished.', usage,
+      review: scenario === 'missing verdict' ? undefined : { verdict: 'pass', text: scenario === 'empty verdict text' ? ' ' : 'Reviewed by the peer.' },
+    });
     try {
       const { task, artifact, reviewRuns } = await legacyVerdictFreeze(f, { detail: 'Review must be nonempty text (maximum 100000 characters).' });
       const route = `/api/tasks/${task.id}`;
@@ -219,6 +225,71 @@ for (const scenario of ['valid after first skip', 'valid with first reviewer out
         const notices = recovered.events.filter(e => e.type === 'task.blocked' && e.runId === artifact.runId);
         assert.deepEqual(notices.map(e => e.text), outstanding ? [events.at(-1)!.text] : []);
         if (scenario !== 'verdict write fails') assert.deepEqual(recovered.events, after.events);
+        assert.deepEqual(sent, [peer.id]);
+      } finally { await reopened.app.close(); }
+    } finally { release(); await f.cleanup(); }
+  });
+}
+
+for (const action of ['skip-review', 'rework'] as const) {
+  test(`a failed review diagnostic preserves the confirmed exit and permits ${action} after restart`, async () => {
+    const usage = { outputTokens: 31, source: 'peer runtime', complete: true };
+    const evidence = 'Original peer process exited with code 0.';
+    const { f, runtimes, started, release, sent } = await heldReviewFixture({ status: 'succeeded', evidence, usage,
+      review: action === 'rework' ? { verdict: 'pass', text: 'v'.repeat(32_000) } : undefined });
+    try {
+      const { task, artifact, reviewRuns: [first, peer] } = await legacyVerdictFreeze(f, { detail: 'Review must be nonempty text (maximum 100000 characters).' });
+      const route = `/api/tasks/${task.id}`;
+      assert.equal((await f.post(`${route}/continue-artifact`, { requestId: 'continue', version: task.version, artifactId: artifact.id })).statusCode, 200);
+      await started;
+      assert.equal((await f.post(`${route}/skip-review`, { artifactId: artifact.id, profileId: first.profileId,
+        version: f.core.getTask(task.id).version, reason: 'Checked the first exit.' })).statusCode, 200);
+      const checkpoint = f.core.snapshot().lastEventSeq;
+      const db = new Store(join(f.dataDir, 'workbench.sqlite'));
+      try {
+        // ROLLBACK simulates SQLite abandoning the transaction when the next write cannot fit.
+        const types = action === 'rework' ? "'review.saved','review.missing_verdict','task.blocked'" : "'review.missing_verdict'";
+        db.db.exec(`CREATE TRIGGER reject_review_writes BEFORE INSERT ON events
+          WHEN json_extract(NEW.data, '$.type') IN (${types}) BEGIN SELECT RAISE(ROLLBACK, 'Injected storage limit'); END;`);
+        release();
+        await f.scheduler.idle();
+        const confirmed = f.core.getRun(peer.id);
+        assert.equal(confirmed.status, 'succeeded');
+        assert.equal(confirmed.evidence, evidence);
+        assert.deepEqual(confirmed.usage, usage);
+        assert.equal(f.core.snapshot().commands.find(command => command.runId === peer.id)?.status, 'finished');
+        assert.deepEqual(f.core.eventsAfter(checkpoint).filter(e => e.runId === peer.id).map(e => e.type), ['run.succeeded']);
+        if (action === 'skip-review') assert.equal(f.core.getTask(task.id).status, 'blocked');
+        await f.app.close();
+        db.db.exec('DROP TRIGGER reject_review_writes');
+      } finally { db.close(); }
+      const reopened = await buildServer({ dataDir: f.dataDir, probe: async () => [], runtimes });
+      try {
+        await reopened.scheduler.idle();
+        const state = reopened.core.snapshot();
+        const recovered = reopened.core.getRun(peer.id);
+        assert.equal(recovered.status, 'succeeded');
+        assert.equal(recovered.evidence, evidence);
+        assert.deepEqual(recovered.usage, usage);
+        assert.deepEqual([recovered.nativeSessionId, recovered.nativeTurnId], ['peer-session', 'peer-turn']);
+        assert.equal(state.commands.find(command => command.runId === peer.id)?.status, 'finished');
+        assert.deepEqual(state.reviews.map(review => [review.profileId, review.skipped]), [[first.profileId, true]]);
+        const blocked = reopened.core.getTask(task.id);
+        assert.equal(blocked.status, 'blocked');
+        assert.equal(blocked.frozen, false);
+        const events = reopened.core.eventsAfter(checkpoint);
+        assert.deepEqual(events.filter(e => e.runId === peer.id).map(e => [e.type, e.source]), [['run.succeeded', 'tool'], ['review.missing_verdict', 'system']]);
+        assert.equal(events.filter(e => e.type === 'task.blocked' && e.text.includes('1 位指定复核者')).length, 1);
+        reopened.core.recover();
+        assert.deepEqual(reopened.core.eventsAfter(checkpoint), events);
+        const headers = await pairHeaders(reopened);
+        const result = await reopened.app.inject({ method: 'POST', url: `${route}/${action}`, headers,
+          payload: action === 'rework' ? { requestId: 'new-flow', version: blocked.version }
+            : { artifactId: artifact.id, profileId: peer.profileId, version: blocked.version, reason: 'Checked the peer exit.' } });
+        assert.equal(result.statusCode, 200);
+        const next = reopened.core.getTask(task.id);
+        assert.equal(next.status, action === 'rework' ? 'pending' : 'awaiting_acceptance');
+        assert.equal(next.flow, action === 'rework' ? task.flow + 1 : task.flow);
         assert.deepEqual(sent, [peer.id]);
       } finally { await reopened.app.close(); }
     } finally { release(); await f.cleanup(); }
