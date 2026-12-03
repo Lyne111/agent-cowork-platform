@@ -351,6 +351,111 @@ try {
   const file = await fileDownload;
   assert.equal(file.suggestedFilename(), 'result.txt');
   assert.equal(await readFile((await file.path())!, 'utf8'), content);
+
+  // Skip-review pins task version, artifactId and reviewer, and invalidates if the artifact changes.
+  let skipPhase: 'v1' | 'v2' | 'done' = 'v1';
+  let capturedSkipPayload: Record<string, unknown> | undefined;
+  const skipStateHandler = async (route: Parameters<Parameters<typeof page.route>[1]>[0]) => {
+    const response = await route.fetch();
+    const body = await response.json();
+    const targetTask = body.tasks.find((item: { id: string }) => item.id === task.id);
+    const v1Artifact = body.artifacts.find((item: { taskId: string }) => item.taskId === task.id);
+    if (targetTask && v1Artifact && skipPhase !== 'done') {
+      targetTask.reviewerIds = ['harness-reviewer'];
+      targetTask.status = 'blocked';
+      body.runs.push({
+        id: 'skip-check-review-run',
+        taskId: task.id,
+        projectId: project.id,
+        profileId: 'harness-reviewer',
+        profileVersion: 1,
+        provider: 'deepseek-harness',
+        model: null,
+        role: 'review',
+        flow: targetTask.flow,
+        ownerGeneration: targetTask.ownerGeneration,
+        status: 'failed',
+        workspacePath: '',
+        artifactId: skipPhase === 'v1' ? v1Artifact.id : 'browser-result-v2',
+        context: {
+          goal: targetTask.goal,
+          criteria: targetTask.criteria,
+          project,
+          profile: body.profiles[1],
+          rules: [],
+          artifactId: v1Artifact.id,
+          decisions: [],
+          hash: 'test-hash',
+        },
+        nativeSessionId: null,
+        nativeTurnId: null,
+        evidence: null,
+        error: '复核未提交意见',
+        usage: null,
+        createdAt: v1Artifact.createdAt,
+        updatedAt: v1Artifact.createdAt,
+      });
+      if (skipPhase === 'v2') {
+        targetTask.version = targetTask.version + 1;
+        targetTask.artifactId = 'browser-result-v2';
+        body.artifacts.push({
+          ...v1Artifact,
+          id: 'browser-result-v2',
+          version: 2,
+          summary: '第二版成果',
+        });
+      }
+    }
+    await route.fulfill({ response, json: body });
+  };
+  const skipPostHandler = async (route: Parameters<Parameters<typeof page.route>[1]>[0]) => {
+    capturedSkipPayload = route.request().postDataJSON() as Record<string, unknown>;
+    skipPhase = 'done';
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        id: 'skip-review-recorded',
+        taskId: task.id,
+        runId: null,
+        skipped: true,
+        artifactId: capturedSkipPayload.artifactId,
+        profileId: capturedSkipPayload.profileId,
+        verdict: 'changes_requested',
+        text: capturedSkipPayload.reason,
+        createdAt: new Date().toISOString(),
+      }),
+    });
+  };
+  await page.route('**/api/state', skipStateHandler);
+  await page.route(/\/api\/tasks\/[^/]+\/skip-review$/, skipPostHandler);
+  await page.getByRole('button', { name: '刷新记录', exact: true }).click();
+  await page.getByText('当前成果 v1', { exact: false }).waitFor();
+  await page.getByRole('button', { name: '记录跳过决定', exact: true }).click();
+  await page.getByText('本次跳过将固定记录针对 成果 v1').waitFor();
+  await page.getByLabel('跳过原因', { exact: true }).fill('我只检查过第一版');
+
+  skipPhase = 'v2';
+  await page.getByRole('button', { name: '刷新记录', exact: true }).click();
+  await page.getByRole('alert').filter({ hasText: '成果已更新为 v2' }).waitFor();
+  assert(await page.getByRole('button', { name: '确认跳过这位复核者', exact: true }).isDisabled());
+  assert(await page.getByLabel('跳过原因', { exact: true }).isDisabled());
+  await page.getByRole('button', { name: '按最新成果 v2 重新填写', exact: true }).click();
+  assert.equal(
+    await page.getByLabel('跳过原因', { exact: true }).inputValue(),
+    '',
+    'Old skip reason must be cleared after artifact change.',
+  );
+  await page.getByText('本次跳过将固定记录针对 成果 v2').waitFor();
+  await page.getByLabel('跳过原因', { exact: true }).fill('已核对第二版后跳过');
+  await page.getByRole('button', { name: '确认跳过这位复核者', exact: true }).click();
+  await page.getByRole('button', { name: '确认跳过这位复核者', exact: true }).waitFor({ state: 'hidden' });
+  assert.equal(capturedSkipPayload?.artifactId, 'browser-result-v2');
+  assert.equal(capturedSkipPayload?.profileId, 'harness-reviewer');
+  assert.equal(capturedSkipPayload?.reason, '已核对第二版后跳过');
+  await page.unroute('**/api/state', skipStateHandler);
+  await page.unroute(/\/api\/tasks\/[^/]+\/skip-review$/, skipPostHandler);
+
   assert.deepEqual(errors, [], 'Browser must not report uncaught runtime errors.');
   console.log('Browser smoke passed: pairing, reload, SSE reconnection, rule export, artifact preview/download, project and task workflows, desktop/mobile layout.');
 } catch (error) {
