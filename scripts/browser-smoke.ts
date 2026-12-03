@@ -418,7 +418,7 @@ try {
   await page.getByRole('button', { name: '记录讨论', exact: true }).click();
   await page.waitForFunction(
     targetId => {
-      const items = document.querySelectorAll('.timeline .timeline-item');
+      const items = document.querySelectorAll('.timeline li');
       return Array.from(items).filter(el => el.textContent?.includes('跨页恢复同一写入')).length === 2;
     },
     activeTaskId,
@@ -557,7 +557,7 @@ try {
   // 第 1 个请求尚未返回时连发 2 次后台刷新，必须合并为仅 1 个后续待执行拉取，不得并发请求
   server.core.comment(activeTaskId, '串行合并触发 1');
   server.core.comment(activeTaskId, '串行合并触发 2');
-  await page.waitForTimeout(260);
+  await page.waitForTimeout(550);
   assert.equal(maxConcurrentState, 1, '在途 /api/state 并发数绝不允许超过 1。');
   releaseFirstStateHold();
   await waitSecondState;
