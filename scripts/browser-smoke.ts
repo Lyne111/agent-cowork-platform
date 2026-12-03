@@ -916,6 +916,109 @@ try {
     '解除错误冻结后须保留另一位复核者的已有意见。',
   );
 
+  // 回归（e946f75）：continue-artifact 后跳过唯一执行过的复核者，任务因剩余复核缺决定而保持 blocked(frozen=false)，须显示系统级 task.blocked 原因而非实现未交付兜底
+  const checkerProfile = server.core.getProfile('antigravity-checker');
+  const continuedBlockedTask = server.core.createTask({
+    requestId: 'continued-blocked-task',
+    projectId: project.id,
+    title: '继续后缺少剩余复核决定任务',
+    goal: '验证系统级 task.blocked 提示与继续验收/返工可用性',
+    criteria: '缺决定时提示具体原因，补齐跳过决定后进入待验收',
+    ownerId: 'codex-implementer',
+    reviewerIds: ['harness-reviewer', 'antigravity-checker'],
+  });
+  const cbWs = await createTaskWorkspace(project.path, baseCommit, join(server.dataDir, 'workspaces'), continuedBlockedTask.id);
+  const cbImpl = server.core.enqueueTask({
+    requestId: 'cb-impl',
+    taskId: continuedBlockedTask.id,
+    expectedVersion: server.core.getTask(continuedBlockedTask.id).version,
+    workspacePath: cbWs.path,
+  });
+  assert.equal(server.core.claimNext()?.id, cbImpl.id);
+  await writeFile(join(cbWs.path, 'cb.txt'), 'continued blocked artifact\n');
+  server.core.confirmResult({ runId: cbImpl.id, status: 'succeeded', evidence: 'cb impl succeeded' });
+  const cbSnap = await captureArtifact({
+    workspacePath: cbWs.path,
+    baseCommit,
+    artifactRoot: join(server.dataDir, 'artifacts'),
+    artifactId: 'cb-art-1',
+    runId: cbImpl.id,
+  });
+  const disabledChecker = server.core.saveProfile({
+    id: checkerProfile.id,
+    expectedVersion: checkerProfile.version,
+    name: checkerProfile.name,
+    role: checkerProfile.role,
+    provider: checkerProfile.provider,
+    model: checkerProfile.model,
+    instructions: checkerProfile.instructions,
+    enabled: false,
+  });
+  server.core.addArtifact(
+    {
+      runId: cbImpl.id,
+      baseCommit,
+      path: cbSnap.path,
+      hash: cbSnap.artifactHash,
+      files: cbSnap.manifest,
+      diff: await readFile(cbSnap.diffPath, 'utf8'),
+      summary: '继续后缺少决定测试成果',
+    },
+    cbSnap.snapshotPath,
+  );
+  server.core.saveProfile({
+    id: disabledChecker.id,
+    expectedVersion: disabledChecker.version,
+    name: disabledChecker.name,
+    role: disabledChecker.role,
+    provider: disabledChecker.provider,
+    model: disabledChecker.model,
+    instructions: disabledChecker.instructions,
+    enabled: true,
+  });
+  const cbRev1 = server.core.claimNext(r => r.taskId === continuedBlockedTask.id && r.profileId === 'harness-reviewer');
+  assert(cbRev1);
+  server.core.confirmResult({ runId: cbRev1.id, status: 'succeeded', evidence: 'finished without verdict' });
+  server.core.blockTask(continuedBlockedTask.id, '成果或复核记录保存失败：复核执行没有返回有效意见。');
+
+  await page.getByRole('button', { name: /^任务看板/ }).click();
+  await page.locator('.task-card').filter({ hasText: continuedBlockedTask.title }).click();
+  await page.getByRole('button', { name: '核对并继续当前成果', exact: true }).click();
+  await page.getByRole('dialog').waitFor({ state: 'visible' });
+  await page.getByLabel('我已核对当前成果信息，确认解除此次错误冻结并继续处理').check();
+  await page.getByRole('button', { name: '确认核对并继续', exact: true }).click();
+  await page.getByRole('dialog').waitFor({ state: 'hidden' });
+
+  await page.getByRole('tab', { name: /成果与复核/ }).click();
+  const harnessDecisionCard = page.locator('.decision-card').filter({ hasText: '代码复核者' });
+  await harnessDecisionCard.getByRole('button', { name: '记录跳过决定', exact: true }).click();
+  await harnessDecisionCard.getByLabel('跳过原因', { exact: true }).fill('已核对原复核的退出证据');
+  await harnessDecisionCard.getByRole('button', { name: '确认跳过这位复核者', exact: true }).click();
+  await harnessDecisionCard.waitFor({ state: 'hidden' });
+
+  await page.locator('.task-brief').getByText('被阻塞', { exact: true }).waitFor();
+  await page.locator('.task-brief').getByText(/原有复核执行均已结束.*1 位指定复核者缺少决定/).waitFor();
+  assert.equal(
+    await page.getByText('本轮实现执行未能成功交付成果', { exact: false }).count(),
+    0,
+    '存在系统 task.blocked 说明时不得误显示实现未交付兜底文案。',
+  );
+  assert.equal(await page.getByRole('button', { name: '确认返工', exact: true }).count(), 1);
+  assert.equal(await page.locator('.decision-card').filter({ hasText: checkerProfile.name }).count(), 1);
+
+  await page.reload({ waitUntil: 'domcontentloaded' });
+  await page.locator('.task-brief').getByText(/原有复核执行均已结束.*1 位指定复核者缺少决定/).waitFor();
+  assert.equal(await page.getByText('本轮实现执行未能成功交付成果', { exact: false }).count(), 0);
+
+  await page.locator('.task-brief').getByRole('button', { name: '前往成果与复核', exact: true }).click();
+  const checkerDecisionCard = page.locator('.decision-card').filter({ hasText: checkerProfile.name });
+  await checkerDecisionCard.getByRole('button', { name: '记录跳过决定', exact: true }).click();
+  await checkerDecisionCard.getByLabel('跳过原因', { exact: true }).fill('人工决定跳过剩余复核');
+  await checkerDecisionCard.getByRole('button', { name: '确认跳过这位复核者', exact: true }).click();
+  await checkerDecisionCard.waitFor({ state: 'hidden' });
+  await page.locator('.task-brief').getByText('待验收', { exact: true }).waitFor();
+  assert.equal(server.core.getTask(continuedBlockedTask.id).status, 'awaiting_acceptance');
+
   // Must-fix #4 & 契约第 7 条：真实 stop-all 计数与 affectedRuns 响应，且不受停止范围外新增 queued run 干扰
   const stopTask1 = server.core.createTask({
     requestId: 'stop-all-t1',

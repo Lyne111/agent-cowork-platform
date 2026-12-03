@@ -611,6 +611,15 @@ export function TaskDetail({
       !reviews.some((review) => review.artifactId === task.artifactId && review.profileId === id),
   );
   const freezeMessage = task.freezeReason === 'error' && events.find((event) => event.type === 'task.blocked')?.text;
+  const currentArtifact = task.artifactId ? artifacts.find((artifact) => artifact.id === task.artifactId) : undefined;
+  /** 提取当前成果实现执行对应的最新系统级 task.blocked 说明，避免误展示实现未交付兜底文案。 */
+  const artifactBlockedMessage =
+    !task.frozen && task.status === 'blocked' && currentArtifact
+      ? events.find(
+          (event) =>
+            event.type === 'task.blocked' && event.source === 'system' && event.runId === currentArtifact.runId,
+        )?.text
+      : undefined;
   const blocked = startBlockReason(state, task);
   const hasActive = runs.some((run) => !['succeeded', 'failed', 'stopped'].includes(run.status));
   const canStart = task.status === 'pending' && !hasActive;
@@ -837,19 +846,31 @@ export function TaskDetail({
               正在向原生工具请求停止当前执行；收到工具终态回执或人工核对前，不会发起新的派单。
             </div>
           )}
-          {!hasActive && task.status === 'blocked' && !task.frozen && failedReviewRuns.length > 0 && (
+          {task.status === 'blocked' && !task.frozen && artifactBlockedMessage && (
             <div className="callout warning">
-              复核执行已结束但缺少意见（
-              {failedReviewRuns
-                .map((run) => state.profiles.find((profile) => profile.id === run.profileId)?.name || '复核者')
-                .join('、')}
-              ）。请前往「成果与复核」记录跳过决定以继续验收，或点击「确认返工」开启新一轮执行。{' '}
+              {artifactBlockedMessage}{' '}
               <button type="button" className="text-button" onClick={() => setTab('artifacts')}>
                 前往成果与复核
               </button>
             </div>
           )}
-          {task.artifactId && !task.frozen && pausedReviewers.length > 0 && (
+          {!hasActive &&
+            task.status === 'blocked' &&
+            !task.frozen &&
+            !artifactBlockedMessage &&
+            failedReviewRuns.length > 0 && (
+              <div className="callout warning">
+                复核执行已结束但缺少意见（
+                {failedReviewRuns
+                  .map((run) => state.profiles.find((profile) => profile.id === run.profileId)?.name || '复核者')
+                  .join('、')}
+                ）。请前往「成果与复核」记录跳过决定以继续验收，或点击「确认返工」开启新一轮执行。{' '}
+                <button type="button" className="text-button" onClick={() => setTab('artifacts')}>
+                  前往成果与复核
+                </button>
+              </div>
+            )}
+          {task.artifactId && !task.frozen && !artifactBlockedMessage && pausedReviewers.length > 0 && (
             <div className="callout warning">
               指定的复核者已停用。可以重新启用角色继续复核，或在“成果与复核”中记录跳过原因。{' '}
               <button className="text-button" onClick={toProjects}>
@@ -860,6 +881,7 @@ export function TaskDetail({
           {!hasActive &&
             task.status === 'blocked' &&
             !task.frozen &&
+            !artifactBlockedMessage &&
             pausedReviewers.length === 0 &&
             failedReviewRuns.length === 0 && (
               <div className="callout warning">
