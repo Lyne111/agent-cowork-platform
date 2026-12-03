@@ -1,4 +1,4 @@
-import { createContext, useContext, useId, useRef, useState, type FormEvent } from 'react';
+import { createContext, useCallback, useContext, useId, useRef, useState, type FormEvent } from 'react';
 import type { RoleProfile, RuleRevision, Task } from '../../../packages/protocol/src/index.js';
 import { newRequestId, type AppState } from './api.js';
 import { Field, kindLabels, providerLabels, roleLabels, scopeLabels } from './ui.js';
@@ -42,6 +42,14 @@ export function makeIntentKey(path: string, body: unknown): string {
 export type PendingRequestIdStore = {
   getRequestId: (intentKey: string) => string;
   clearIntent: (intentKey: string) => void;
+  subscribeSettled: (listener: (event: SettledIntentEvent) => void) => () => void;
+};
+
+export type SettledIntentEvent = {
+  intentKey: string;
+  path: string;
+  body: unknown;
+  result: MutateResult;
 };
 
 export const PendingRequestIdContext = createContext<PendingRequestIdStore | null>(null);
@@ -83,7 +91,15 @@ export function useIdempotentIntent() {
     if (targetKey === lastKeyRef.current) lastKeyRef.current = null;
   }
 
-  return { begin, end, requestIdForPayload, clear };
+  const subscribeSettled = useCallback(
+    (listener: (event: SettledIntentEvent) => void) => {
+      if (store) return store.subscribeSettled(listener);
+      return () => {};
+    },
+    [store],
+  );
+
+  return { begin, end, requestIdForPayload, clear, subscribeSettled };
 }
 
 type Common = { state: AppState; busy: boolean; mutate: Mutate; done: () => void };

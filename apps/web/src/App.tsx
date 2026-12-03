@@ -20,6 +20,7 @@ import {
   type Mutate,
   type MutateResult,
   type PendingRequestIdStore,
+  type SettledIntentEvent,
 } from './forms.js';
 import { AcceptanceForm, ContinueArtifactForm, TaskDetail } from './TaskDetail.js';
 import { Board } from './Board.js';
@@ -402,11 +403,19 @@ export function App() {
   const retryDelayRef = useRef(500);
   const inFlightRef = useRef(false);
   const intentIdsRef = useRef<Map<string, string>>(new Map());
+  const settledListenersRef = useRef<Set<(event: SettledIntentEvent) => void>>(new Set());
   const [pendingWrites, setPendingWrites] = useState<PendingWrite[]>([]);
 
   const clearPendingIntent = useCallback((intentKey: string) => {
     intentIdsRef.current.delete(intentKey);
     setPendingWrites((current) => current.filter((item) => item.intentKey !== intentKey));
+  }, []);
+
+  const notifySettled = useCallback((intentKey: string, path: string, body: unknown, result: MutateResult) => {
+    const event: SettledIntentEvent = { intentKey, path, body, result };
+    for (const listener of settledListenersRef.current) {
+      listener(event);
+    }
   }, []);
 
   const pendingStore = useMemo<PendingRequestIdStore>(
@@ -420,6 +429,12 @@ export function App() {
         return requestId;
       },
       clearIntent: clearPendingIntent,
+      subscribeSettled: (listener: (event: SettledIntentEvent) => void) => {
+        settledListenersRef.current.add(listener);
+        return () => {
+          settledListenersRef.current.delete(listener);
+        };
+      },
     }),
     [clearPendingIntent],
   );
@@ -628,13 +643,15 @@ export function App() {
           `无法确认操作是否已保存（${message}）。该操作未绑定请求编号，请先刷新记录核对最新状态后再决定是否重新操作。`,
         );
       }
-      return {
+      const outcomeResult: MutateResult = {
         ok: false,
         outcome: isRejected ? 'rejected' : 'unknown',
         error: message,
         status: caught instanceof ApiError ? caught.status : undefined,
         code: caught instanceof ApiError ? caught.code : undefined,
       };
+      if (isRejected && intentKey) notifySettled(intentKey, path, body, outcomeResult);
+      return outcomeResult;
     }
 
     // 写请求已确认成功，立即清理对应的幂等重试状态并阻止旧读请求覆盖本次变更
@@ -646,12 +663,16 @@ export function App() {
       await refresh();
       setRefreshError('');
       setNotice(successText);
-      return { ok: true, refreshed: true, data };
+      const result: MutateResult = { ok: true, refreshed: true, data };
+      if (intentKey) notifySettled(intentKey, path, body, result);
+      return result;
     } catch (refreshCaught) {
       const message = refreshCaught instanceof Error ? refreshCaught.message : '刷新最新状态失败';
       const refreshMessage = `${successText}，但刷新最新状态失败（${message}）。请点击「重试刷新」获取最新记录。`;
       setRefreshError(refreshMessage);
-      return { ok: true, refreshed: false, data, refreshError: refreshMessage };
+      const result: MutateResult = { ok: true, refreshed: false, data, refreshError: refreshMessage };
+      if (intentKey) notifySettled(intentKey, path, body, result);
+      return result;
     } finally {
       inFlightRef.current = false;
       setBusy(false);

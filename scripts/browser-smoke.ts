@@ -296,12 +296,18 @@ try {
   await page.locator('.timeline').getByText('@实现者 这是一条讨论，不授权执行。', { exact: true }).waitFor();
   assert.equal(server.core.snapshot().runs.length, 0);
 
-  // 写入成功但随后刷新失败：清空输入且仅提供重试刷新，不触发重复提交
+  // 写入成功但随后刷新失败：清空输入且仅提供重试刷新，并在点击“重试刷新”前阻止自动退避抢先移除按钮
   let failStateForComment = true;
+  let holdAutoRetryBeforeClick = false;
+  let releaseManualRefreshGate!: () => void;
+  const manualRefreshGate = new Promise<void>(resolve => { releaseManualRefreshGate = resolve; });
   const failStateHandler = async (route: Parameters<Parameters<typeof page.route>[1]>[0]) => {
     if (failStateForComment) {
       await route.fulfill({ status: 503, contentType: 'application/json', body: JSON.stringify({ error: '状态服务暂不可用', code: 'UNAVAILABLE' }) });
       return;
+    }
+    if (holdAutoRetryBeforeClick) {
+      await manualRefreshGate;
     }
     await route.fallback();
   };
@@ -316,10 +322,79 @@ try {
     '写入成功后刷新失败不得残留或重复写入。',
   );
   assert.equal(await page.getByRole('button', { name: '重试上次提交', exact: true }).count(), 0);
+  holdAutoRetryBeforeClick = true;
   failStateForComment = false;
   await page.getByRole('button', { name: '重试刷新', exact: true }).click();
+  holdAutoRetryBeforeClick = false;
+  releaseManualRefreshGate();
   await page.locator('.timeline').getByText('保存成功但刷新失败测试', { exact: true }).waitFor();
   await page.unroute('**/api/state', failStateHandler);
+
+  // Must-fix #1（9eafe98 复审）：同页直接点击横幅“重试上次提交”成功后同样清空原稿且禁用再次误点；并发新草稿保留
+  const bannerSamePageIds: string[] = [];
+  let releaseBannerRetry!: () => void;
+  const bannerRetryPending = new Promise<void>(resolve => { releaseBannerRetry = resolve; });
+  let bannerRetrySeen!: () => void;
+  const waitBannerRetry = new Promise<void>(resolve => { bannerRetrySeen = resolve; });
+  let bannerStep = 0;
+  const bannerSamePageHandler = async (route: Parameters<Parameters<typeof page.route>[1]>[0]) => {
+    const request = route.request();
+    if (request.method() !== 'POST') {
+      await route.fallback();
+      return;
+    }
+    const body = request.postDataJSON() as { requestId?: string };
+    bannerSamePageIds.push(String(body.requestId || ''));
+    bannerStep++;
+    if (bannerStep === 1 || bannerStep === 3) {
+      const realCommitted = await route.fetch();
+      assert.equal(realCommitted.status(), 200);
+      await route.fulfill({ status: 503, contentType: 'application/json', body: JSON.stringify({ error: '写入回执超时', code: 'TIMEOUT' }) });
+      return;
+    }
+    if (bannerStep === 4) {
+      bannerRetrySeen();
+      await bannerRetryPending;
+    }
+    await route.fallback();
+  };
+  await page.route(/\/api\/tasks\/[^/]+\/comment$/, bannerSamePageHandler);
+  await page.getByLabel('补充任务讨论', { exact: true }).fill('同页横幅重试清空草稿');
+  await page.getByRole('button', { name: '记录讨论', exact: true }).click();
+  await page.getByRole('button', { name: '重试上次提交', exact: true }).waitFor();
+  await page.getByRole('button', { name: '重试上次提交', exact: true }).click();
+  await page.locator('.timeline').getByText('同页横幅重试清空草稿', { exact: true }).waitFor();
+  assert.equal(bannerSamePageIds[0], bannerSamePageIds[1], '同页横幅重试必须沿用同一次 requestId。');
+  assert.equal(
+    server.core.snapshot().events.filter(event => event.text === '同页横幅重试清空草稿').length,
+    1,
+    '同页横幅重试后 SQLite 只能有 1 条记录。',
+  );
+  assert.equal(
+    await page.getByLabel('补充任务讨论', { exact: true }).inputValue(),
+    '',
+    '通过横幅重试确认成功后必须清空原输入框草稿。',
+  );
+  assert(
+    await page.getByRole('button', { name: '记录讨论', exact: true }).isDisabled(),
+    '原草稿清空后「记录讨论」按钮必须禁用，防止同页误点再交第 2 条。',
+  );
+
+  await page.getByLabel('补充任务讨论', { exact: true }).fill('横幅重放在途旧草稿');
+  await page.getByRole('button', { name: '记录讨论', exact: true }).click();
+  await page.getByRole('button', { name: '重试上次提交', exact: true }).waitFor();
+  await page.getByRole('button', { name: '重试上次提交', exact: true }).click();
+  await waitBannerRetry;
+  await page.getByLabel('补充任务讨论', { exact: true }).fill('横幅重放期间新草稿');
+  releaseBannerRetry();
+  await page.locator('.timeline').getByText('横幅重放在途旧草稿', { exact: true }).waitFor();
+  assert.equal(
+    await page.getByLabel('补充任务讨论', { exact: true }).inputValue(),
+    '横幅重放期间新草稿',
+    '横幅重试期间用户改写的新草稿不得被清空。',
+  );
+  await page.getByLabel('补充任务讨论', { exact: true }).fill('');
+  await page.unroute(/\/api\/tasks\/[^/]+\/comment$/, bannerSamePageHandler);
 
   // Must-fix #5 & #8：真实落库后返回 503 -> 同页重试复用同 requestId（SQLite 仅 1 条），提交期间新草稿保留
   const samePageRequestIds: string[] = [];

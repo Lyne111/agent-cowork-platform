@@ -704,6 +704,18 @@ export function TaskDetail({
           : container;
     target?.focus({ preventScroll: true });
   }, [focusKey, focus?.kind, focusState.valid, focusState.openArtifacts, tab]);
+
+  // 无论是页面按钮直接重提，还是通过工作台横幅重试确认成功，均仅在输入仍等于已提交正文时清稿
+  useEffect(() => {
+    const commentPath = `/api/tasks/${task.id}/comment`;
+    return commentIntent.subscribeSettled(({ path, body, result }) => {
+      if (!result.ok || path !== commentPath || !body || typeof body !== 'object') return;
+      const submittedText = (body as { text?: unknown }).text;
+      if (typeof submittedText !== 'string') return;
+      setComment((current) => (current === submittedText ? '' : current));
+    });
+  }, [commentIntent.subscribeSettled, task.id]);
+
   async function addComment(event: FormEvent) {
     event.preventDefault();
     if (!commentIntent.begin()) return;
