@@ -4,6 +4,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Core } from '../../packages/core/src/index.js';
+import { Store } from '../../packages/core/src/store.js';
 import type { Task, Run } from '../../packages/protocol/src/index.js';
 
 function fixture(t: test.TestContext) {
@@ -244,6 +245,35 @@ for (const first of ['question', 'approval'] as const) {
     assert.equal(f.core.snapshot().questions.find(q => q.id === question.id)?.status, 'answered');
   });
 }
+
+test('startup expires v0.2.0 pending requests on already unverified runs without touching answers or stop evidence', t => {
+  const f = fixture(t);
+  const run = f.queue(f.task());
+  f.core.claimNext();
+  const question = (nativeId: string) => f.core.addQuestion({ runId: run.id, nativeId, prompt: 'Question?' });
+  const approval = (nativeId: string) => f.core.addApproval({ runId: run.id, nativeId, prompt: 'Approve?', kind: 'edit', options: ['allow'] });
+  const answeredQuestion = f.core.answerQuestion(question('answered-q').id, 'Recorded answer');
+  const answeredApproval = f.core.answerApproval(approval('answered-a').id, 'allow');
+  const pendingQuestion = question('old-q');
+  const pendingApproval = approval('old-a');
+  f.core.requestStop(run.taskId);
+  f.core.recordEvent({ id: 'lost', runId: run.id, source: 'system', type: 'run.unverified', status: 'unverified',
+    text: 'Original native transport disconnected.', evidence: 'Original stop was not confirmed.' });
+  const before = f.core.snapshot();
+  const legacy = new Store(join(f.dir, 'state.sqlite'));
+  try {
+    legacy.transaction(() => { legacy.put('questions', pendingQuestion); legacy.put('approvals', pendingApproval); });
+  } finally { legacy.close(); }
+  for (let i = 0; i < 2; i++) {
+    const state = f.restart().snapshot();
+    assert.deepEqual(state.questions, [answeredQuestion, { ...pendingQuestion, status: 'expired' }]);
+    assert.deepEqual(state.approvals, [answeredApproval, { ...pendingApproval, status: 'expired' }]);
+    assert.deepEqual(state.tasks, before.tasks);
+    assert.deepEqual(state.runs, before.runs);
+    assert.deepEqual(state.commands, before.commands);
+    assert.deepEqual(state.events, before.events);
+  }
+});
 
 test('verified recovery can track the original run while explicit stop freezes remain intact',t=>{
   const f=fixture(t);const task=f.task();const run=f.queue(task);f.core.claimNext();

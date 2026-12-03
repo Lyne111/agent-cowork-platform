@@ -99,6 +99,15 @@ export class Store {
       LIMIT 1
     `).get(runId, runId);
   }
+  expireUnverifiedRequests(): void {
+    for (const table of ['approvals', 'questions']) {
+      this.db.prepare(`
+        UPDATE ${table} SET data=json_set(data, '$.status', 'expired')
+        WHERE run_id IN (SELECT id FROM runs WHERE status='unverified')
+          AND json_extract(data, '$.status')='pending'
+      `).run();
+    }
+  }
   setting<T>(key: string, fallback: T): T {
     const row = this.db.prepare('SELECT value FROM settings WHERE key=?').get(key) as { value: string } | undefined;
     return row ? JSON.parse(row.value) as T : fallback;

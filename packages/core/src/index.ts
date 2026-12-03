@@ -226,9 +226,10 @@ export class Core {
       const affected=this.store.all<Run>('runs').filter(r=>!terminal(r.status)&&r.status!=='queued'&&r.status!=='unverified');
       for(const run of affected) {
         this.store.put('runs',{...run,status:'unverified',updatedAt:now()});this.commandStatus(run.id,'unverified');
-        const task=this.getTask(run.taskId);this.bump(task,{frozen:true,freezeReason:task.freezeReason??'recovery',status:'blocked'});this.expireRequests(run.id);
+        const task=this.getTask(run.taskId);this.bump(task,{frozen:true,freezeReason:task.freezeReason??'recovery',status:'blocked'});
         this.log(this.getTask(run.taskId),'run.recovery_required','system','Service restarted. Original execution must be inspected; dispatch will not be repeated.',run.id);
       }
+      this.store.expireUnverifiedRequests();
       return affected.length;
     });
   }
