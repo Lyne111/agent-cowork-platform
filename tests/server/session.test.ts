@@ -12,6 +12,18 @@ type Server = Awaited<ReturnType<typeof start>>;
 const pair = (server: Server, code: string) =>
   server.app.inject({ method: 'POST', url: '/api/session/pair', headers, payload: { code } });
 
+function assertCredentialComparison(actual: string, expected: string, match: boolean) {
+  assert.equal(actual === expected, match);
+}
+
+test('credential comparison failures contain only boolean results', () => {
+  for (const match of [true, false]) {
+    assert.throws(() => assertCredentialComparison('fixture-secret-a', match ? 'fixture-secret-b' : 'fixture-secret-a', match),
+      (error: unknown) => error instanceof assert.AssertionError && typeof error.actual === 'boolean'
+        && typeof error.expected === 'boolean' && !error.message.includes('fixture-secret'));
+  }
+});
+
 test('only a host-issued single-use pairing code establishes a user session', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'cowork-pair-'));
   let server = await start(dir);
@@ -24,10 +36,10 @@ test('only a host-issued single-use pairing code establishes a user session', as
   const { token, csrfToken } = response.json();
   const authorization = `Bearer ${token}`;
   const getSession = () => server.app.inject({ url: '/api/session', headers: { host, authorization } });
-  assert.equal((await getSession()).json().csrfToken, csrfToken);
+  assertCredentialComparison((await getSession()).json().csrfToken, csrfToken, true);
   const second = (await pair(server, server.issuePairingCode())).json();
-  assert.notEqual(token, second.token);
-  assert.notEqual(csrfToken, second.csrfToken);
+  assertCredentialComparison(token, second.token, false);
+  assertCredentialComparison(csrfToken, second.csrfToken, false);
   const write = (auth: string, csrf: string) => server.app.inject({ method: 'POST', url: '/api/control/pause',
     headers: { ...headers, authorization: auth, 'x-csrf-token': csrf }, payload: { paused: true } });
   assert.equal((await write(authorization, second.csrfToken)).statusCode, 403);

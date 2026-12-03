@@ -5,7 +5,7 @@ import { chmod, lstat, mkdtemp, mkdir, readdir, readFile, rm, writeFile } from '
 import { tmpdir } from 'node:os';
 import { resolve, join } from 'node:path';
 import { createServer } from 'node:net';
-import { chromium } from 'playwright';
+import { chromium, type Page } from 'playwright';
 import { buildServer } from '../apps/server/src/index.js';
 import { captureArtifact, createTaskWorkspace } from '../packages/workspace/src/index.js';
 
@@ -45,6 +45,10 @@ async function makeTreeWritable(target: string): Promise<void> {
   await chmod(target, 0o600).catch(() => {});
 }
 
+function failureScreenshot(page: Page, path?: string) {
+  return page.screenshot({ path, fullPage: true, mask: [page.getByLabel('一次性配对码', { exact: true })] });
+}
+
 const root = resolve(import.meta.dirname, '..');
 const temporary = await mkdtemp(join(tmpdir(), 'cowork-browser-'));
 const projectPath = join(temporary, '中文 project');
@@ -78,7 +82,12 @@ try {
   diagnosticPage = page;
   page.on('pageerror', error => errors.push(error.message));
   await page.goto(`http://127.0.0.1:${port}`, { waitUntil: 'domcontentloaded' });
-  await page.getByLabel('一次性配对码').fill(server.issuePairingCode());
+  const pairingField = page.getByLabel('一次性配对码', { exact: true });
+  await pairingField.fill('11111111');
+  const firstDiagnostic = await failureScreenshot(page);
+  await pairingField.fill('88888888');
+  assert.equal(firstDiagnostic.equals(await failureScreenshot(page)), true, 'Pairing values must be masked in failure screenshots.');
+  await pairingField.fill(server.issuePairingCode());
   await page.getByRole('button', { name: '配对并进入' }).click();
   await page.getByRole('button', { name: '项目与连接', exact: true }).click();
   await page.getByRole('button', { name: '添加项目', exact: true }).click();
@@ -192,7 +201,7 @@ try {
   console.log('Browser smoke passed: pairing, reload, SSE reconnection, rule export, artifact preview/download, project and task workflows, desktop/mobile layout.');
 } catch (error) {
   await mkdir(join(root, 'artifacts'), { recursive: true });
-  await diagnosticPage?.screenshot({ path: join(root, 'artifacts/browser-failure.png'), fullPage: true });
+  if (diagnosticPage) await failureScreenshot(diagnosticPage, join(root, 'artifacts/browser-failure.png'));
   console.error('Browser errors:', errors);
   console.error((await diagnosticPage?.locator('body').innerText())?.slice(0, 6000));
   throw error;
