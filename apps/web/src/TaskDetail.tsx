@@ -1277,6 +1277,7 @@ export function AcceptanceForm({
   const [targetTask, setTargetTask] = useState(task);
   const [submitting, setSubmitting] = useState(false);
   const [refreshingLatest, setRefreshingLatest] = useState(false);
+  const [refreshError, setRefreshError] = useState('');
   const [staleConflict, setStaleConflict] = useState(false);
   const [comment, setComment] = useState('');
   const [confirmed, setConfirmed] = useState(false);
@@ -1290,6 +1291,7 @@ export function AcceptanceForm({
 
   async function viewLatestArtifact() {
     setRefreshingLatest(true);
+    setRefreshError('');
     try {
       const latest = await onRefresh();
       const nextTask = latest.tasks.find((item) => item.id === targetTask.id);
@@ -1298,8 +1300,9 @@ export function AcceptanceForm({
       setConfirmed(false);
       intent.clear();
       clearError();
-    } catch {
-      // 刷新失败由外层 refreshError 提示
+    } catch (caught) {
+      const message = caught instanceof Error ? caught.message : '连接本地服务失败';
+      setRefreshError(`刷新最新成果失败（${message}），请重试。`);
     } finally {
       setRefreshingLatest(false);
     }
@@ -1355,6 +1358,11 @@ export function AcceptanceForm({
                 {refreshingLatest ? '正在刷新…' : '查看最新成果'}
               </button>
             </div>
+            {refreshError && (
+              <div className="inline-error" role="alert">
+                {refreshError}
+              </div>
+            )}
           </div>
         )}
         {!stale && notAwaiting && (

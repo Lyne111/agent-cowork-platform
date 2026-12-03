@@ -1039,7 +1039,17 @@ try {
   // 验收冲突（STALE_ARTIFACT）保留意见、提供查看最新成果并重置勾选状态
   await page.locator('.task-card').filter({ hasText: downloadTask.title }).click();
   let acceptConflictTriggered = false;
+  let failAcceptRefreshOnce = false;
   const acceptStateHandler = async (route: Parameters<Parameters<typeof page.route>[1]>[0]) => {
+    if (failAcceptRefreshOnce) {
+      failAcceptRefreshOnce = false;
+      await route.fulfill({
+        status: 503,
+        contentType: 'application/json',
+        body: JSON.stringify({ error: '状态服务暂时不可用', code: 'UNAVAILABLE' }),
+      });
+      return;
+    }
     const response = await route.fetch();
     const body = await response.json();
     const targetTask = body.tasks.find((item: { id: string }) => item.id === downloadTask.id);
@@ -1069,8 +1079,12 @@ try {
   await page.getByRole('button', { name: '查看最新成果', exact: true }).waitFor();
   assert(await page.getByRole('button', { name: '确认通过验收', exact: true }).isDisabled());
   assert.equal(await page.getByLabel('验收意见（可选）', { exact: true }).inputValue(), '验收第一版意见');
+  failAcceptRefreshOnce = true;
+  await page.getByRole('button', { name: '查看最新成果', exact: true }).click();
+  await page.getByRole('dialog').getByRole('alert').filter({ hasText: '刷新最新成果失败' }).waitFor();
   await page.getByRole('button', { name: '查看最新成果', exact: true }).click();
   await page.getByRole('dialog').getByText('第二版最新成果', { exact: true }).waitFor();
+  assert.equal(await page.getByRole('dialog').getByRole('alert').filter({ hasText: '刷新最新成果失败' }).count(), 0);
   assert.equal(await page.getByLabel('我已检查对应成果、证据和复核意见，确认接受这一版').isChecked(), false);
   assert.equal(await page.getByLabel('验收意见（可选）', { exact: true }).inputValue(), '验收第一版意见');
   await page.getByRole('button', { name: '关闭弹窗', exact: true }).click();
