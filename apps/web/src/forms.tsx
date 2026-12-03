@@ -17,6 +17,18 @@ export function summarizeExcerpt(text: string, max = 24): string {
   return normalized.length > max ? `${normalized.slice(0, max)}…` : normalized;
 }
 
+/** 截取可在任务详情核对的任务短编号，用于在同类重名任务间消除歧义。 */
+export function shortTaskId(taskId: string): string {
+  return taskId.slice(0, 8);
+}
+
+/** 构造提交时冻结的任务目标摘要，包含所属项目、标题与可核对的短编号。 */
+export function formatTaskTarget(state: AppState, task: Pick<Task, 'id' | 'projectId' | 'title'>): string {
+  const projectName = state.projects.find((project) => project.id === task.projectId)?.name;
+  const label = `任务「${task.title}」#${shortTaskId(task.id)}`;
+  return projectName ? `${projectName} / ${label}` : label;
+}
+
 export type Mutate = (
   path: string,
   body: unknown,
@@ -570,11 +582,17 @@ export function TaskForm({ state, busy, mutate, done }: Common) {
       const payload = { projectId, title, goal, criteria, ownerId, reviewerIds };
       const path = '/api/tasks';
       const trimmedTitle = title.trim();
+      const projectName = state.projects.find((project) => project.id === projectId)?.name;
+      const targetSummary = trimmedTitle
+        ? projectName
+          ? `${projectName} / 任务「${trimmedTitle}」`
+          : `任务「${trimmedTitle}」`
+        : undefined;
       const result = await mutate(
         path,
         { ...payload, requestId: intent.requestIdForPayload(path, payload) },
         '任务已创建，可在详情中检查流程并启动',
-        { label: '创建任务', targetSummary: trimmedTitle ? `任务「${trimmedTitle}」` : undefined },
+        { label: '创建任务', targetSummary },
       );
       if (result.ok) {
         intent.clear();
@@ -700,7 +718,7 @@ export function ReworkForm({ state, task, busy, mutate, done }: Common & { task:
         path,
         { ...payload, requestId: intent.requestIdForPayload(path, payload) },
         '返工要求已保存，新一轮执行需重新启动',
-        { label: '确认返工并新建轮次', targetSummary: `任务「${task.title}」` },
+        { label: '确认返工并新建轮次', targetSummary: formatTaskTarget(state, task) },
       );
       if (result.ok) {
         intent.clear();

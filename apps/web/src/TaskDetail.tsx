@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import type { Artifact, Question, Run, Task } from '../../../packages/protocol/src/index.js';
 import { apiFetch, type AppState, type QueueBlock, type WebTask } from './api.js';
-import { summarizeExcerpt, useIdempotentIntent, type Mutate } from './forms.js';
+import { formatTaskTarget, shortTaskId, summarizeExcerpt, useIdempotentIntent, type Mutate } from './forms.js';
 import type { TaskFocusTarget } from './types.js';
 import {
   downloadBlob,
@@ -731,7 +731,7 @@ export function TaskDetail({
         '讨论记录已保存',
         {
           label: '保存讨论记录',
-          targetSummary: excerpt ? `任务「${task.title}」：“${excerpt}”` : `任务「${task.title}」`,
+          targetSummary: excerpt ? `${formatTaskTarget(state, task)}：“${excerpt}”` : formatTaskTarget(state, task),
         },
       );
       if (result.ok) {
@@ -756,7 +756,7 @@ export function TaskDetail({
         path,
         { ...payload, requestId: startIntent.requestIdForPayload(path, payload) },
         '已请求启动，执行状态以工具回执为准',
-        { label: '请求启动任务', targetSummary: `任务「${task.title}」（v${task.version}）` },
+        { label: '请求启动任务', targetSummary: `${formatTaskTarget(state, task)}（v${task.version}）` },
       );
       if (result.ok || result.outcome === 'rejected') {
         startIntent.clear();
@@ -1279,6 +1279,10 @@ export function TaskDetail({
           <dl className="compact-meta vertical">
             <dt>所属项目</dt>
             <dd>{project?.name || '未知项目'}</dd>
+            <dt>任务编号</dt>
+            <dd>
+              <code title={task.id}>#{shortTaskId(task.id)}</code>
+            </dd>
             <dt>基准版本</dt>
             <dd>
               <code>{project?.baseCommit.slice(0, 12) || '未知'}</code>
@@ -1370,7 +1374,7 @@ export function AcceptanceForm({
         '已验收指定成果版本',
         {
           label: '提交成果验收',
-          targetSummary: `任务「${targetTask.title}」成果 v${artifact?.version ?? '?'}`,
+          targetSummary: `${formatTaskTarget(state, targetTask)} 成果 v${artifact?.version ?? '?'}`,
         },
       );
       if (result.ok) {
@@ -1392,7 +1396,8 @@ export function AcceptanceForm({
     <form onSubmit={submit}>
       <fieldset className="form-fieldset" disabled={busy || submitting}>
         <p className="form-intro">
-          你正在验收 <strong>{targetTask.title}</strong> 的成果 <strong>v{artifact?.version ?? '?'}</strong>
+          你正在验收 <strong>{targetTask.title}</strong>（<code>#{shortTaskId(targetTask.id)}</code>）的成果{' '}
+          <strong>v{artifact?.version ?? '?'}</strong>
           。如成果在打开此页面后发生变化，服务会拒绝过期的验收。
         </p>
         {stale && (
@@ -1485,7 +1490,7 @@ export function ContinueArtifactForm({
         '已核对当前成果并解除此次错误冻结，可继续处理缺失的复核意见',
         {
           label: '继续当前成果',
-          targetSummary: `任务「${task.title}」成果 v${artifact?.version ?? '?'}`,
+          targetSummary: `${formatTaskTarget(state, task)} 成果 v${artifact?.version ?? '?'}`,
         },
       );
       if (result.ok) {
@@ -1503,8 +1508,8 @@ export function ContinueArtifactForm({
     <form onSubmit={submit}>
       <fieldset className="form-fieldset" disabled={busy || submitting}>
         <p className="form-intro">
-          正在核对任务 <strong>{task.title}</strong>（任务 v{task.version}）的当前成果{' '}
-          <strong>v{artifact?.version ?? '?'}</strong>
+          正在核对任务 <strong>{task.title}</strong>（<code>#{shortTaskId(task.id)}</code> · 任务 v{task.version}
+          ）的当前成果 <strong>v{artifact?.version ?? '?'}</strong>
           。服务端将重新验证当前流程、负责人代次、成果哈希与历史错误证据；核对通过后仅解除这一次错误冻结，保留其他复核者的已有执行，不影响主动停止造成的冻结。
         </p>
         <div className="callout">

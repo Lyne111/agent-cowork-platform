@@ -290,6 +290,9 @@ try {
   assert.equal(await page.locator('.task-row').count(), 2);
   await page.getByRole('button', { name: '看板', exact: true }).click();
   await page.locator('.task-card').first().click();
+  const activeTaskId = decodeURIComponent(new URL(page.url()).hash.replace(/^#tasks\//, '').split('?')[0]);
+  const activeShortId = activeTaskId.slice(0, 8);
+  await page.locator('.detail-aside').getByText(`#${activeShortId}`, { exact: true }).waitFor();
   assert(await page.getByRole('button', { name: '启动任务', exact: true }).isDisabled());
   await page.getByLabel('补充任务讨论', { exact: true }).fill('@实现者 这是一条讨论，不授权执行。');
   await page.getByRole('button', { name: '记录讨论', exact: true }).click();
@@ -362,7 +365,7 @@ try {
   await page.getByLabel('补充任务讨论', { exact: true }).fill('同页横幅重试清空草稿');
   await page.getByRole('button', { name: '记录讨论', exact: true }).click();
   const samePageBannerRetryBtn = page.getByRole('button', {
-    name: '重试上次提交：保存讨论记录（任务「补充使用文档」：“同页横幅重试清空草稿”）',
+    name: `重试上次提交：保存讨论记录（浏览器验证项目 / 任务「补充使用文档」#${activeShortId}：“同页横幅重试清空草稿”）`,
     exact: true,
   });
   await samePageBannerRetryBtn.waitFor();
@@ -387,7 +390,7 @@ try {
   await page.getByLabel('补充任务讨论', { exact: true }).fill('横幅重放在途旧草稿');
   await page.getByRole('button', { name: '记录讨论', exact: true }).click();
   const samePageDraftRetryBtn = page.getByRole('button', {
-    name: '重试上次提交：保存讨论记录（任务「补充使用文档」：“横幅重放在途旧草稿”）',
+    name: `重试上次提交：保存讨论记录（浏览器验证项目 / 任务「补充使用文档」#${activeShortId}：“横幅重放在途旧草稿”）`,
     exact: true,
   });
   await samePageDraftRetryBtn.waitFor();
@@ -475,12 +478,10 @@ try {
     await route.fallback();
   };
   await page.route(/\/api\/tasks\/[^/]+\/comment$/, crossNavHandler);
-  const currentTaskUrl = page.url();
-  const activeTaskId = decodeURIComponent(new URL(currentTaskUrl).hash.replace(/^#tasks\//, '').split('?')[0]);
   await page.getByLabel('补充任务讨论', { exact: true }).fill('跨页恢复同一写入');
   await page.getByRole('button', { name: '记录讨论', exact: true }).click();
   const crossNavRetryBtn = page.getByRole('button', {
-    name: '重试上次提交：保存讨论记录（任务「补充使用文档」：“跨页恢复同一写入”）',
+    name: `重试上次提交：保存讨论记录（浏览器验证项目 / 任务「补充使用文档」#${activeShortId}：“跨页恢复同一写入”）`,
     exact: true,
   });
   await crossNavRetryBtn.waitFor();
@@ -532,7 +533,7 @@ try {
   await page.getByLabel('补充任务讨论', { exact: true }).fill('放弃后清除横幅');
   await page.getByRole('button', { name: '记录讨论', exact: true }).click();
   const abandonBtn = page.getByRole('button', {
-    name: '放弃本次重试：保存讨论记录（任务「补充使用文档」：“放弃后清除横幅”）',
+    name: `放弃本次重试：保存讨论记录（浏览器验证项目 / 任务「补充使用文档」#${activeShortId}：“放弃后清除横幅”）`,
     exact: true,
   });
   await abandonBtn.waitFor();
@@ -1339,23 +1340,24 @@ try {
   await page.getByRole('button', { name: '刷新记录', exact: true }).click();
   await page.getByRole('status').filter({ hasText: '已获取最新记录' }).waitFor();
 
-  // Must-fix #2（9eafe98 复审）：两笔未决验收同时在看板出现可区分的目标任务与成果版次及按钮名称，点击只验收选中任务
+  // Must-fix #1（9ed8423 复审）：同项目、同名任务、同 v1 成果的两笔未决验收，看板横幅与按钮名称仍可精确分辨并可核对短编号
   const acceptTaskA = server.core.createTask({
     requestId: 'multi-accept-a',
     projectId: project.id,
-    title: '并发未决验收任务甲',
-    goal: '验证双笔未决验收横幅可区分',
-    criteria: '准确分辨任务甲',
+    title: '同名未决验收任务',
+    goal: '验证同项目同名同版次横幅可区分（甲）',
+    criteria: '准确分辨第一笔同名任务',
     ownerId: 'codex-implementer',
   });
   const acceptTaskB = server.core.createTask({
     requestId: 'multi-accept-b',
     projectId: project.id,
-    title: '并发未决验收任务乙',
-    goal: '验证双笔未决验收横幅可区分',
-    criteria: '准确分辨任务乙',
+    title: '同名未决验收任务',
+    goal: '验证同项目同名同版次横幅可区分（乙）',
+    criteria: '准确分辨第二笔同名任务',
     ownerId: 'codex-implementer',
   });
+  assert.notEqual(acceptTaskA.id.slice(0, 8), acceptTaskB.id.slice(0, 8));
   for (const [tag, t] of [
     ['a', acceptTaskA],
     ['b', acceptTaskB],
@@ -1385,7 +1387,7 @@ try {
         hash: snap.artifactHash,
         files: snap.manifest,
         diff: await readFile(snap.diffPath, 'utf8'),
-        summary: `并发验收成果 ${tag}`,
+        summary: `同名任务成果 ${tag}`,
       },
       snap.snapshotPath,
     );
@@ -1404,34 +1406,41 @@ try {
     await route.fallback();
   };
   await page.route(/\/api\/tasks\/[^/]+\/accept$/, twoAcceptHandler);
-  await page.getByRole('button', { name: /^任务看板/ }).click();
-  for (const title of [acceptTaskA.title, acceptTaskB.title]) {
-    await page.locator('.task-card').filter({ hasText: title }).click();
+  for (const t of [acceptTaskA, acceptTaskB]) {
+    await page.evaluate(tid => {
+      window.location.hash = `tasks/${encodeURIComponent(tid)}`;
+    }, t.id);
+    await page.locator('.detail-aside').getByText(`#${t.id.slice(0, 8)}`, { exact: true }).waitFor();
     await page.getByRole('button', { name: '验收当前成果', exact: true }).click();
     await page.getByRole('dialog').waitFor({ state: 'visible' });
+    await page.getByRole('dialog').getByText(`#${t.id.slice(0, 8)}`, { exact: false }).waitFor();
     await page.getByLabel('我已检查对应成果、证据和复核意见，确认接受这一版').check();
     await page.getByRole('button', { name: '确认通过验收', exact: true }).click();
     await page.getByRole('dialog').getByRole('alert').filter({ hasText: '无法确认操作是否已保存' }).waitFor();
     await page.getByRole('button', { name: '关闭弹窗', exact: true }).click();
     await page.getByRole('dialog').waitFor({ state: 'hidden' });
-    await page.getByRole('button', { name: /^任务看板/ }).click();
   }
+  await page.getByRole('button', { name: /^任务看板/ }).click();
+  const acceptSummaryA = `浏览器验证项目 / 任务「同名未决验收任务」#${acceptTaskA.id.slice(0, 8)} 成果 v1`;
+  const acceptSummaryB = `浏览器验证项目 / 任务「同名未决验收任务」#${acceptTaskB.id.slice(0, 8)} 成果 v1`;
   const retryAcceptABtn = page.getByRole('button', {
-    name: '重试上次提交：提交成果验收（任务「并发未决验收任务甲」成果 v1）',
+    name: `重试上次提交：提交成果验收（${acceptSummaryA}）`,
     exact: true,
   });
   const retryAcceptBBtn = page.getByRole('button', {
-    name: '重试上次提交：提交成果验收（任务「并发未决验收任务乙」成果 v1）',
+    name: `重试上次提交：提交成果验收（${acceptSummaryB}）`,
     exact: true,
   });
   const discardAcceptABtn = page.getByRole('button', {
-    name: '放弃本次重试：提交成果验收（任务「并发未决验收任务甲」成果 v1）',
+    name: `放弃本次重试：提交成果验收（${acceptSummaryA}）`,
     exact: true,
   });
   const discardAcceptBBtn = page.getByRole('button', {
-    name: '放弃本次重试：提交成果验收（任务「并发未决验收任务乙」成果 v1）',
+    name: `放弃本次重试：提交成果验收（${acceptSummaryB}）`,
     exact: true,
   });
+  await page.getByText(acceptSummaryA, { exact: false }).waitFor();
+  await page.getByText(acceptSummaryB, { exact: false }).waitFor();
   await retryAcceptABtn.waitFor();
   await retryAcceptBBtn.waitFor();
   assert.equal(await discardAcceptABtn.count(), 1);
@@ -1440,14 +1449,19 @@ try {
     server.core.snapshot().acceptances.filter(a => a.taskId === acceptTaskA.id || a.taskId === acceptTaskB.id).length,
     0,
   );
+  const acceptBRespPromise = page.waitForResponse(
+    res => res.request().method() === 'POST' && res.url().includes(`/api/tasks/${encodeURIComponent(acceptTaskB.id)}/accept`) && res.status() === 200,
+  );
   await retryAcceptBBtn.click();
+  await acceptBRespPromise;
   await retryAcceptBBtn.waitFor({ state: 'hidden' });
   await page.locator('.toast').filter({ hasText: '已验收指定成果版本' }).waitFor();
   const acceptAfterB = server.core.snapshot().acceptances;
-  assert.equal(acceptAfterB.filter(a => a.taskId === acceptTaskB.id).length, 1, '应真实通过任务乙的验收。');
-  assert.equal(acceptAfterB.filter(a => a.taskId === acceptTaskA.id).length, 0, '任务甲绝不能被误验收。');
+  assert.equal(acceptAfterB.filter(a => a.taskId === acceptTaskB.id).length, 1, '应真实通过第二笔同名任务的验收。');
+  assert.equal(acceptAfterB.filter(a => a.taskId === acceptTaskA.id).length, 0, '第一笔同名任务绝不能被误验收。');
   await discardAcceptABtn.click();
   await retryAcceptABtn.waitFor({ state: 'hidden' });
+  assert.equal(server.core.snapshot().acceptances.filter(a => a.taskId === acceptTaskA.id).length, 0);
   await page.unroute(/\/api\/tasks\/[^/]+\/accept$/, twoAcceptHandler);
 
   // 跨项目角色经验规则保留 projectId: null 并在变更角色时重置确认框
