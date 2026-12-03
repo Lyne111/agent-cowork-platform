@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import type { Artifact, Question, Run, Task } from '../../../packages/protocol/src/index.js';
-import { apiFetch, type AppState } from './api.js';
+import { apiFetch, type AppState, type QueueBlock } from './api.js';
 import { useIdempotentIntent, type Mutate } from './forms.js';
 import type { TaskFocusTarget } from './types.js';
 import {
@@ -9,6 +9,7 @@ import {
   Field,
   Icon,
   providerLabels,
+  queueBlockLabels,
   runLabels,
   sourceLabels,
   Status,
@@ -208,7 +209,9 @@ function SkipReviewBox({
   artifactVersion,
   profileId,
   name,
-  failedStatus,
+  queuedRun,
+  queueBlock,
+  endedStatus,
   busy,
   mutate,
 }: {
@@ -216,7 +219,9 @@ function SkipReviewBox({
   artifactVersion?: number;
   profileId: string;
   name: string;
-  failedStatus?: 'failed' | 'stopped';
+  queuedRun?: Run;
+  queueBlock?: QueueBlock;
+  endedStatus?: 'succeeded' | 'failed' | 'stopped';
   busy: boolean;
   mutate: Mutate;
 }) {
@@ -280,9 +285,15 @@ function SkipReviewBox({
       intent.end();
     }
   }
-  const heading = failedStatus
-    ? `${name} 的复核执行${failedStatus === 'failed' ? '失败' : '已停止'}，未能提交复核意见`
-    : `${name} 尚未提交当前成果的复核`;
+  const heading = queuedRun
+    ? queueBlock
+      ? `${name} 的复核执行正在排队，当前无法领取`
+      : `${name} 的复核执行正在排队等待派发`
+    : endedStatus === 'succeeded'
+      ? `${name} 的复核执行已结束，但未返回复核意见`
+      : endedStatus
+        ? `${name} 的复核执行${endedStatus === 'failed' ? '失败' : '已停止'}，未能提交复核意见`
+        : `${name} 尚未提交当前成果的复核`;
   return (
     <div className="decision-card">
       <div className="row-between">
@@ -298,11 +309,18 @@ function SkipReviewBox({
           {expanded ? '收起' : '记录跳过决定'}
         </button>
       </div>
+      {queueBlock && (
+        <div className="callout warning">
+          暂不能领取（{queueBlockLabels[queueBlock.code] || queueBlock.code}）：{queueBlock.message}
+        </div>
+      )}
       {expanded && pinned && (
         <form onSubmit={submit}>
           <p className="form-intro">
             本次跳过将固定记录针对 <strong>成果 v{pinned.artifactVersion ?? '?'}</strong>（任务 v{pinned.version}
-            ）的决定，不会标记为复核通过，也不会自动验收成果。
+            ）的决定
+            {queuedRun ? '。该复核仍在排队中、尚未发送给工具；确认跳过将同时结束该排队执行，' : '，'}
+            不会标记为复核通过，也不会自动验收成果。
           </p>
           {stale && (
             <div className="callout warning" role="alert">
@@ -558,6 +576,9 @@ export function TaskDetail({
   const unverifiedRuns = runs.filter((run) => run.status === 'unverified');
   const stoppingRuns = runs.filter((run) => run.status === 'stopping');
   const currentFlowRuns = runs.filter((run) => run.flow === task.flow);
+  const blockedQueuedReviews = currentFlowRuns.filter(
+    (run) => run.role === 'review' && run.status === 'queued' && Boolean(state.queueBlocks?.[run.id]),
+  );
   const failedReviewRuns = currentFlowRuns.filter(
     (run) =>
       run.role === 'review' &&
@@ -818,6 +839,25 @@ export function TaskDetail({
                 </button>
               </div>
             )}
+          {!task.frozen && blockedQueuedReviews.length > 0 && (
+            <div className="callout warning">
+              <div>
+                有 {blockedQueuedReviews.length} 项排队中的复核暂时无法被领取：
+                {blockedQueuedReviews
+                  .map((run) => {
+                    const block = state.queueBlocks?.[run.id];
+                    const reviewerName =
+                      state.profiles.find((profile) => profile.id === run.profileId)?.name || '复核者';
+                    return `${reviewerName}（${queueBlockLabels[block?.code || ''] || block?.code || '不可领取'}：${block?.message || ''}）`;
+                  })
+                  .join('；')}
+                。
+              </div>
+              <button type="button" className="text-button" onClick={() => setTab('artifacts')}>
+                前往成果与复核处理
+              </button>
+            </div>
+          )}
           {task.status === 'awaiting_acceptance' && changesRequestedReviews.length > 0 && (
             <div className="callout warning">
               已有复核者给出“建议修改”意见。请先查看「成果与复核」中的具体反馈；若采纳修改意见请点击「确认返工」，若确认可接受仍可直接点击「验收当前成果」。{' '}
@@ -1000,7 +1040,7 @@ export function TaskDetail({
               )}
               {task.artifactId &&
                 !task.frozen &&
-                task.status !== 'completed' &&
+                !['completed', 'cancelled'].includes(task.status) &&
                 task.reviewerIds
                   .filter(
                     (id) =>
@@ -1009,16 +1049,22 @@ export function TaskDetail({
                         (run) =>
                           run.profileId === id &&
                           run.flow === task.flow &&
-                          !['succeeded', 'failed', 'stopped'].includes(run.status),
+                          ['sending', 'accepted', 'running', 'waiting_user', 'stopping', 'unverified'].includes(
+                            run.status,
+                          ),
                       ),
                   )
                   .map((id) => {
-                    const failedRun = currentFlowRuns.find(
+                    const queuedRun = currentFlowRuns.find(
+                      (run) => run.profileId === id && run.role === 'review' && run.status === 'queued',
+                    );
+                    const endedRun = currentFlowRuns.find(
                       (run) =>
                         run.profileId === id &&
                         run.role === 'review' &&
-                        (run.status === 'failed' || run.status === 'stopped'),
+                        ['succeeded', 'failed', 'stopped'].includes(run.status),
                     );
+                    const queueBlock = queuedRun ? state.queueBlocks?.[queuedRun.id] : undefined;
                     return (
                       <SkipReviewBox
                         key={id}
@@ -1026,7 +1072,9 @@ export function TaskDetail({
                         artifactVersion={artifacts.find((artifact) => artifact.id === task.artifactId)?.version}
                         profileId={id}
                         name={state.profiles.find((profile) => profile.id === id)?.name || '复核者'}
-                        failedStatus={failedRun?.status as 'failed' | 'stopped' | undefined}
+                        queuedRun={queuedRun}
+                        queueBlock={queueBlock}
+                        endedStatus={endedRun?.status as 'succeeded' | 'failed' | 'stopped' | undefined}
                         busy={busy}
                         mutate={mutate}
                       />
@@ -1074,6 +1122,12 @@ export function TaskDetail({
                       <dt>工作区</dt>
                       <dd className="break-all">{run.workspacePath || '尚未分配'}</dd>
                     </dl>
+                    {run.status === 'queued' && state.queueBlocks?.[run.id] && (
+                      <div className="callout warning">
+                        暂不能领取（{queueBlockLabels[state.queueBlocks[run.id].code] || state.queueBlocks[run.id].code}
+                        ）：{state.queueBlocks[run.id].message}
+                      </div>
+                    )}
                     {run.status === 'unverified' && (
                       <div className="callout warning">
                         此执行结果待核实，请在上方“需要你处理”区域填写核对说明并确认原执行状态。

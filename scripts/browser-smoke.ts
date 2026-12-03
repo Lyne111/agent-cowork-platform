@@ -591,6 +591,94 @@ try {
   await page.getByRole('button', { name: '刷新记录', exact: true }).click();
   await page.getByRole('status').filter({ hasText: '已获取最新记录' }).waitFor();
 
+  // Queued reviews show queueBlocks reasons and can be skipped directly.
+  let queuedSkipped = false;
+  let queuedSkipBody: Record<string, unknown> | undefined;
+  const queuedStateHandler = async (route: Parameters<Parameters<typeof page.route>[1]>[0]) => {
+    const response = await route.fetch();
+    const body = await response.json();
+    const targetTask = body.tasks.find((item: { id: string }) => item.id === task.id);
+    const v1Artifact = body.artifacts.find((item: { taskId: string }) => item.taskId === task.id);
+    if (targetTask && v1Artifact && !queuedSkipped) {
+      targetTask.reviewerIds = ['harness-reviewer'];
+      targetTask.status = 'running';
+      body.runs.push({
+        id: 'queued-review-run',
+        taskId: task.id,
+        projectId: project.id,
+        profileId: 'harness-reviewer',
+        profileVersion: 1,
+        provider: 'deepseek-harness',
+        model: null,
+        role: 'review',
+        flow: targetTask.flow,
+        ownerGeneration: targetTask.ownerGeneration,
+        status: 'queued',
+        workspacePath: v1Artifact.path,
+        artifactId: v1Artifact.id,
+        context: {
+          goal: targetTask.goal,
+          criteria: targetTask.criteria,
+          project,
+          profile: body.profiles[1],
+          rules: [],
+          artifactId: v1Artifact.id,
+          decisions: [],
+          hash: 'queued-hash',
+        },
+        nativeSessionId: null,
+        nativeTurnId: null,
+        evidence: null,
+        error: null,
+        usage: null,
+        createdAt: v1Artifact.createdAt,
+        updatedAt: v1Artifact.createdAt,
+      });
+      body.queueBlocks = {
+        'queued-review-run': {
+          code: 'provider_unavailable',
+          message: 'DeepSeek Harness 暂未完成验证',
+        },
+      };
+    }
+    await route.fulfill({ response, json: body });
+  };
+  const queuedSkipHandler = async (route: Parameters<Parameters<typeof page.route>[1]>[0]) => {
+    queuedSkipBody = route.request().postDataJSON() as Record<string, unknown>;
+    queuedSkipped = true;
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        id: 'queued-skip-review',
+        taskId: task.id,
+        runId: null,
+        skipped: true,
+        artifactId: queuedSkipBody.artifactId,
+        profileId: queuedSkipBody.profileId,
+        verdict: 'changes_requested',
+        text: queuedSkipBody.reason,
+        createdAt: new Date().toISOString(),
+      }),
+    });
+  };
+  await page.route('**/api/state', queuedStateHandler);
+  await page.route(/\/api\/tasks\/[^/]+\/skip-review$/, queuedSkipHandler);
+  await page.getByRole('button', { name: '刷新记录', exact: true }).click();
+  await page.locator('.task-card').filter({ hasText: task.title }).click();
+  await page.getByText('DeepSeek Harness 暂未完成验证', { exact: false }).first().waitFor();
+  await page.getByRole('button', { name: '前往成果与复核处理', exact: true }).click();
+  await page.getByText('暂不能领取（工具暂不可派单）：DeepSeek Harness 暂未完成验证', { exact: true }).waitFor();
+  await page.getByRole('button', { name: '记录跳过决定', exact: true }).click();
+  await page.getByText('该复核仍在排队中、尚未发送给工具', { exact: false }).waitFor();
+  await page.getByLabel('跳过原因', { exact: true }).fill('跳过排队中复核');
+  await page.getByRole('button', { name: '确认跳过这位复核者', exact: true }).click();
+  await page.getByRole('button', { name: '确认跳过这位复核者', exact: true }).waitFor({ state: 'hidden' });
+  assert.equal(queuedSkipBody?.profileId, 'harness-reviewer');
+  assert.equal(queuedSkipBody?.reason, '跳过排队中复核');
+  await page.unroute('**/api/state', queuedStateHandler);
+  await page.unroute(/\/api\/tasks\/[^/]+\/skip-review$/, queuedSkipHandler);
+
   assert.deepEqual(errors, [], 'Browser must not report uncaught runtime errors.');
   console.log('Browser smoke passed: pairing, reload, SSE reconnection, rule export, artifact preview/download, project and task workflows, desktop/mobile layout.');
 } catch (error) {

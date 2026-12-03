@@ -53,6 +53,13 @@ export const kindLabels: Record<string, string> = {
   fact: '事实',
   experience: '经验',
 };
+export const queueBlockLabels: Record<string, string> = {
+  paused: '全局派单已暂停',
+  profile_disabled: '角色已停用',
+  provider_unavailable: '工具暂不可派单',
+  task_frozen: '任务已冻结',
+  cancel_requested: '任务已请求取消',
+};
 
 export function time(value: string): string {
   const parsed = new Date(value);
