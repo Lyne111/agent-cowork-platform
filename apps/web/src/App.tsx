@@ -1,7 +1,26 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { RuleRevision } from '../../../packages/protocol/src/index.js';
-import { ApiError, apiFetch, request, subscribeToChanges, type AppState, type Connection } from './api.js';
-import { ProjectForm, ProfileForm, RuleForm, TaskForm, ReworkForm, type Mutate, type MutateResult } from './forms.js';
+import {
+  ApiError,
+  apiFetch,
+  newRequestId,
+  request,
+  subscribeToChanges,
+  type AppState,
+  type Connection,
+} from './api.js';
+import {
+  makeIntentKey,
+  PendingRequestIdContext,
+  ProjectForm,
+  ProfileForm,
+  RuleForm,
+  TaskForm,
+  ReworkForm,
+  type Mutate,
+  type MutateResult,
+  type PendingRequestIdStore,
+} from './forms.js';
 import { AcceptanceForm, ContinueArtifactForm, TaskDetail } from './TaskDetail.js';
 import { Board } from './Board.js';
 import type { ModalState, Page } from './types.js';
@@ -52,6 +71,36 @@ function snapshotEventSeq(snapshot: AppState): number {
     return snapshot.lastEventSeq;
   }
   return snapshot.events.reduce((max, event) => (event.seq > max ? event.seq : max), 0);
+}
+
+type PendingWrite = {
+  intentKey: string;
+  path: string;
+  body: unknown;
+  requestId: string;
+  label: string;
+  success: string | ((data: unknown) => string);
+  error: string;
+};
+
+function extractRequestId(body: unknown): string | undefined {
+  if (body && typeof body === 'object' && !Array.isArray(body)) {
+    const value = (body as { requestId?: unknown }).requestId;
+    if (typeof value === 'string' && value.length > 0) return value;
+  }
+  return undefined;
+}
+
+function writeActionLabel(path: string): string {
+  if (path.endsWith('/comment')) return '保存讨论记录';
+  if (path.endsWith('/start')) return '请求启动任务';
+  if (path.endsWith('/accept')) return '提交成果验收';
+  if (path.endsWith('/rework')) return '确认返工并新建轮次';
+  if (path.endsWith('/continue-artifact')) return '继续当前成果';
+  if (path === '/api/profiles') return '保存角色档案';
+  if (path === '/api/rules') return '保存规则版本';
+  if (path === '/api/tasks') return '创建任务';
+  return '提交变更';
 }
 
 function capabilityLabel(value: unknown): string {
@@ -352,6 +401,28 @@ export function App() {
   const retryTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const retryDelayRef = useRef(500);
   const inFlightRef = useRef(false);
+  const intentIdsRef = useRef<Map<string, string>>(new Map());
+  const [pendingWrites, setPendingWrites] = useState<PendingWrite[]>([]);
+
+  const clearPendingIntent = useCallback((intentKey: string) => {
+    intentIdsRef.current.delete(intentKey);
+    setPendingWrites((current) => current.filter((item) => item.intentKey !== intentKey));
+  }, []);
+
+  const pendingStore = useMemo<PendingRequestIdStore>(
+    () => ({
+      getRequestId: (intentKey: string) => {
+        let requestId = intentIdsRef.current.get(intentKey);
+        if (!requestId) {
+          requestId = newRequestId();
+          intentIdsRef.current.set(intentKey, requestId);
+        }
+        return requestId;
+      },
+      clearIntent: clearPendingIntent,
+    }),
+    [clearPendingIntent],
+  );
 
   const clearRetryTimer = useCallback(() => {
     if (retryTimerRef.current !== undefined) {
@@ -522,13 +593,18 @@ export function App() {
     const timer = setTimeout(() => setNotice(''), 4500);
     return () => clearTimeout(timer);
   }, [notice]);
-  const mutate: Mutate = async (path, body, success = '操作已保存'): Promise<MutateResult> => {
+  const mutate: Mutate = async (path, body, success = '操作已保存', options): Promise<MutateResult> => {
     if (inFlightRef.current) {
       return { ok: false, outcome: 'rejected', error: '操作正在提交中，请稍候。' };
     }
     inFlightRef.current = true;
     setBusy(true);
     setError('');
+    const requestId = extractRequestId(body);
+    const intentKey = requestId ? makeIntentKey(path, body) : undefined;
+    if (requestId && intentKey && !intentIdsRef.current.has(intentKey)) {
+      intentIdsRef.current.set(intentKey, requestId);
+    }
     let data: unknown;
     try {
       data = await request(path, body);
@@ -537,9 +613,21 @@ export function App() {
       setBusy(false);
       const isRejected = caught instanceof ApiError && caught.status >= 400 && caught.status < 500;
       const message = caught instanceof Error ? caught.message : '操作失败，请检查服务状态';
-      setError(
-        isRejected ? message : `无法确认操作是否已保存（${message}）。如重试，系统将沿用同一次请求编号防止重复写入。`,
-      );
+      if (isRejected) {
+        if (intentKey) clearPendingIntent(intentKey);
+        setError(message);
+      } else if (requestId && intentKey) {
+        const label = options?.label ?? writeActionLabel(path);
+        setPendingWrites((current) => {
+          const nextItem: PendingWrite = { intentKey, path, body, requestId, label, success, error: message };
+          return [...current.filter((item) => item.intentKey !== intentKey), nextItem];
+        });
+        setError(`无法确认操作是否已保存（${message}）。如重试，系统将沿用同一次请求编号防止重复写入。`);
+      } else {
+        setError(
+          `无法确认操作是否已保存（${message}）。该操作未绑定请求编号，请先刷新记录核对最新状态后再决定是否重新操作。`,
+        );
+      }
       return {
         ok: false,
         outcome: isRejected ? 'rejected' : 'unknown',
@@ -549,6 +637,8 @@ export function App() {
       };
     }
 
+    // 写请求已确认成功，立即清理对应的幂等重试状态并阻止旧读请求覆盖本次变更
+    if (intentKey) clearPendingIntent(intentKey);
     const successText = typeof success === 'function' ? success(data) : success;
     // 写请求已确认成功，阻止此前已发出的旧读请求应用结果，并单独处理状态刷新
     minReadIdRef.current = nextReadIdRef.current + 1;
@@ -622,322 +712,356 @@ export function App() {
                 ? '核对并继续当前成果'
                 : '确认返工要求';
   return (
-    <div className="app-shell">
-      <aside className="sidebar">
-        <a href="#board" className="brand">
-          <span className="brand-mark">
-            <span />
-            <span />
-            <span />
-          </span>
-          <div>
-            <strong>
-              CoWork<span>工作台</span>
-            </strong>
-            <small>让不同的 AI，一起做好工作。</small>
-          </div>
-        </a>
-        <span className="nav-label">工作空间</span>
-        <nav aria-label="主要导航">
-          <button
-            className={page.view === 'board' || page.view === 'task' ? 'active' : ''}
-            aria-label={state?.tasks.length ? `任务看板 ${state.tasks.length}` : '任务看板'}
-            title="任务看板"
-            aria-current={page.view === 'board' || page.view === 'task' ? 'page' : undefined}
-            onClick={() => go({ view: 'board' })}
-          >
-            <Icon name="board" />
-            <span>任务看板</span>
-            {!!state?.tasks.length && <small>{state.tasks.length}</small>}
-          </button>
-          <button
-            className={page.view === 'projects' ? 'active' : ''}
-            aria-label="项目与连接"
-            title="项目与连接"
-            aria-current={page.view === 'projects' ? 'page' : undefined}
-            onClick={() => go({ view: 'projects' })}
-          >
-            <Icon name="folder" />
-            <span>项目与连接</span>
-          </button>
-        </nav>
-        <div className="sidebar-note">
-          <span className="eyebrow">协作约定</span>
-          <p>
-            目标清楚，过程可查。
-            <br />
-            成果固定，由你验收。
-          </p>
-          <div className="sidebar-rule" />
-          <div className="local-indicator">
-            <span className={online ? 'online-dot' : 'offline-dot'} />
-            {online ? '本地服务已连接' : loading ? '正在连接服务' : '实时连接已断开'}
-          </div>
-          <small>v0.2.0</small>
-        </div>
-      </aside>
-      <div className="main-shell">
-        <header className="topbar">
-          <div className="breadcrumb">
-            <span className="workspace-dot" />
-            个人工作空间
-            <Icon name="arrow" size={13} />
-            <strong>{page.view === 'projects' ? '项目与连接' : page.view === 'task' ? '任务详情' : '任务看板'}</strong>
-          </div>
-          <div className="topbar-actions">
-            <span className="local-badge">
-              <Icon name="shield" size={14} />
-              本机存储
+    <PendingRequestIdContext.Provider value={pendingStore}>
+      <div className="app-shell">
+        <aside className="sidebar">
+          <a href="#board" className="brand">
+            <span className="brand-mark">
+              <span />
+              <span />
+              <span />
             </span>
-            <button
-              className="icon-button"
-              disabled={busy || loading}
-              aria-label="刷新记录"
-              title="刷新记录"
-              onClick={() => void manualRefresh()}
-            >
-              <Icon name="refresh" size={17} />
-            </button>
-            <span className="user-avatar" aria-label="当前用户">
-              你
-            </span>
-          </div>
-        </header>
-        <main id="main-content">
-          <div className="page-heading">
             <div>
-              {page.view === 'task' && (
-                <button className="back-button" onClick={() => go({ view: 'board' })}>
-                  <Icon name="back" size={16} />
-                  返回任务看板
-                </button>
-              )}
-              <h1>
-                {page.view === 'projects' ? '项目与连接' : page.view === 'task' ? '任务详情' : '任务看板'}
-                {page.view === 'board' && state && <span className="count">{state.tasks.length}</span>}
-              </h1>
-              <p>
-                {page.view === 'projects'
-                  ? '连接执行工具，定义角色，沉淀可复用的工作方式。'
-                  : page.view === 'task'
-                    ? '跟踪这一次协作的目标、证据与决定。'
-                    : '每一份工作都有负责人、执行记录和明确的验收条件。'}
-              </p>
+              <strong>
+                CoWork<span>工作台</span>
+              </strong>
+              <small>让不同的 AI，一起做好工作。</small>
             </div>
-            {state && (
-              <div className="heading-actions">
-                <div className="dispatch-control">
-                  <span
-                    className={state.paused ? 'paused-caption' : dispatchAvailable ? 'running-caption' : 'off-caption'}
-                  >
-                    <span />
-                    {state.paused ? '派单已暂停' : dispatchAvailable ? '派单未暂停' : '派单入口未启用'}
-                  </span>
-                  <button
-                    className="button subtle small"
-                    disabled={busy}
-                    onClick={() =>
-                      void mutate(
-                        '/api/control/pause',
-                        { paused: !state.paused },
-                        state.paused
-                          ? dispatchAvailable
-                            ? '已恢复后续派单'
-                            : '已解除暂停，AI 派单仍未启用'
-                          : '后续派单已暂停，正在执行的任务会继续',
-                      )
-                    }
-                  >
-                    <Icon name={state.paused ? 'play' : 'pause'} size={15} />
-                    {state.paused ? '恢复派单' : '暂停派单'}
-                  </button>
-                </div>
-                {page.view === 'board' && (
-                  <button
-                    className="button primary"
-                    onClick={() => open(state.projects.length ? { type: 'task' } : { type: 'project' })}
-                  >
-                    <Icon name="plus" size={17} />
-                    {state.projects.length ? '新建任务' : '添加项目'}
-                  </button>
-                )}
-              </div>
-            )}
+          </a>
+          <span className="nav-label">工作空间</span>
+          <nav aria-label="主要导航">
+            <button
+              className={page.view === 'board' || page.view === 'task' ? 'active' : ''}
+              aria-label={state?.tasks.length ? `任务看板 ${state.tasks.length}` : '任务看板'}
+              title="任务看板"
+              aria-current={page.view === 'board' || page.view === 'task' ? 'page' : undefined}
+              onClick={() => go({ view: 'board' })}
+            >
+              <Icon name="board" />
+              <span>任务看板</span>
+              {!!state?.tasks.length && <small>{state.tasks.length}</small>}
+            </button>
+            <button
+              className={page.view === 'projects' ? 'active' : ''}
+              aria-label="项目与连接"
+              title="项目与连接"
+              aria-current={page.view === 'projects' ? 'page' : undefined}
+              onClick={() => go({ view: 'projects' })}
+            >
+              <Icon name="folder" />
+              <span>项目与连接</span>
+            </button>
+          </nav>
+          <div className="sidebar-note">
+            <span className="eyebrow">协作约定</span>
+            <p>
+              目标清楚，过程可查。
+              <br />
+              成果固定，由你验收。
+            </p>
+            <div className="sidebar-rule" />
+            <div className="local-indicator">
+              <span className={online ? 'online-dot' : 'offline-dot'} />
+              {online ? '本地服务已连接' : loading ? '正在连接服务' : '实时连接已断开'}
+            </div>
+            <small>v0.2.0</small>
           </div>
-          {error && !modal && (
-            <div className="alert error" role="alert">
-              <div>{error}</div>
-              <button className="icon-button" aria-label="关闭错误提示" onClick={() => setError('')}>
-                <Icon name="close" size={16} />
-              </button>
+        </aside>
+        <div className="main-shell">
+          <header className="topbar">
+            <div className="breadcrumb">
+              <span className="workspace-dot" />
+              个人工作空间
+              <Icon name="arrow" size={13} />
+              <strong>
+                {page.view === 'projects' ? '项目与连接' : page.view === 'task' ? '任务详情' : '任务看板'}
+              </strong>
             </div>
-          )}
-          {refreshError && !modal && (
-            <div className="alert warning" role="status">
-              <span>{refreshError}</span>
-              <button className="text-button" disabled={busy} onClick={() => void manualRefresh()}>
-                重试刷新
-              </button>
-            </div>
-          )}
-          {notice && (
-            <div className="toast" role="status">
-              <Icon name="check" size={18} />
-              {notice}
-            </div>
-          )}
-          {state?.paused && (
-            <div className="alert warning">
-              <Icon name="pause" size={18} />
-              <span>
-                {stopAll
-                  ? stopAll.retryableRuns > 0
-                    ? stopAll.intentActive
-                      ? `新任务、复核和重试暂不派发。停止范围仍包含 ${stopAll.retryableTasks} 个任务共 ${stopAll.retryableRuns} 条未结束执行可再次请求停止（新增复核不受此停止范围影响）。`
-                      : `新任务、复核和重试暂不派发。当前有 ${stopAll.retryableTasks} 个任务共 ${stopAll.retryableRuns} 条未结束执行可请求停止；已发送的执行仍需单独确认停止。`
-                    : stopAll.intentActive
-                      ? '新任务、复核和重试暂不派发。本轮停止范围内的执行已全部处理，新增复核不受先前停止范围影响。'
-                      : '新任务、复核和重试暂不派发。当前没有可停止的活动执行。'
-                  : '新任务、复核和重试暂不派发；如需停止范围内尚未结束的执行，可点击右侧按钮由服务端核对处理。'}
+            <div className="topbar-actions">
+              <span className="local-badge">
+                <Icon name="shield" size={14} />
+                本机存储
               </span>
               <button
-                className="text-button"
-                disabled={busy || (stopAll ? stopAll.retryableRuns === 0 : false)}
-                title={stopAll && stopAll.retryableRuns === 0 ? '当前停止范围内没有未结束的执行需要停止' : undefined}
-                onClick={() => {
-                  const confirmMessage = stopAll
-                    ? `向停止范围内的 ${stopAll.retryableTasks} 个任务共 ${stopAll.retryableRuns} 条未结束执行请求停止？其余未纳入停止范围的复核或没有未结束执行的任务不会被影响；已有改动保留，未确认结束的工作区继续占用。`
-                    : '由服务端核对当前停止范围内的未结束执行并请求停止？已有改动保留，未确认结束的工作区继续占用。';
-                  if (window.confirm(confirmMessage))
-                    void mutate('/api/control/stop-all', {}, (data) => {
-                      const affectedRuns =
-                        typeof data === 'object' &&
-                        data !== null &&
-                        'affectedRuns' in data &&
-                        typeof (data as { affectedRuns?: unknown }).affectedRuns === 'number'
-                          ? (data as { affectedRuns: number }).affectedRuns
-                          : null;
-                      if (affectedRuns === 0) return '当前停止范围内没有尚未结束的执行';
-                      if (affectedRuns !== null) {
-                        return `已对范围内的 ${affectedRuns} 条未结束执行发出停止请求，结束状态将逐项核对`;
-                      }
-                      return '已向停止范围内的任务发出停止请求，结束状态将逐项核对';
-                    });
-                }}
+                className="icon-button"
+                disabled={busy || loading}
+                aria-label="刷新记录"
+                title="刷新记录"
+                onClick={() => void manualRefresh()}
               >
-                {stopAll
-                  ? stopAll.retryableRuns > 0
-                    ? `请求停止全部（${stopAll.retryableTasks} 个任务 / ${stopAll.retryableRuns} 条执行）`
-                    : '请求停止全部（0 项）'
-                  : '请求停止全部'}
+                <Icon name="refresh" size={17} />
               </button>
+              <span className="user-avatar" aria-label="当前用户">
+                你
+              </span>
             </div>
-          )}
-          {state && !dispatchAvailable && page.view !== 'task' && (
-            <DispatchNotice onShowTools={page.view === 'board' ? () => go({ view: 'projects' }) : undefined} />
-          )}
-          {state && !online && !loading && (
-            <div className="callout warning">实时更新暂不可用。页面保留最近记录，你可以刷新查看最新状态。</div>
-          )}
-          {loading ? (
-            <div className="loading-state">
-              <span className="spinner" />
-              <h2>正在连接你的工作台</h2>
-              <p>读取项目、任务与执行记录…</p>
-            </div>
-          ) : !state ? (
-            <section className="panel">
-              <Empty
-                title="暂时无法连接本地服务"
-                action={
-                  <button className="button primary" disabled={busy} onClick={() => void manualRefresh()}>
-                    重新连接
+          </header>
+          <main id="main-content">
+            <div className="page-heading">
+              <div>
+                {page.view === 'task' && (
+                  <button className="back-button" onClick={() => go({ view: 'board' })}>
+                    <Icon name="back" size={16} />
+                    返回任务看板
                   </button>
-                }
-              >
-                请确认服务正在运行，并使用服务提供的本机地址打开页面。
-              </Empty>
-            </section>
-          ) : page.view === 'projects' ? (
-            <ProjectPage state={state} busy={busy} mutate={mutate} open={open} onError={setError} />
-          ) : page.view === 'task' ? (
-            task ? (
-              <TaskDetail
-                key={task.id}
-                state={state}
-                task={task}
-                focus={page.focus}
-                busy={busy}
-                mutate={mutate}
-                openAccept={() => open({ type: 'accept', task })}
-                openRework={() => open({ type: 'rework', task })}
-                openContinueArtifact={() => open({ type: 'continue-artifact', task })}
-                toProjects={() => go({ view: 'projects' })}
-              />
-            ) : (
+                )}
+                <h1>
+                  {page.view === 'projects' ? '项目与连接' : page.view === 'task' ? '任务详情' : '任务看板'}
+                  {page.view === 'board' && state && <span className="count">{state.tasks.length}</span>}
+                </h1>
+                <p>
+                  {page.view === 'projects'
+                    ? '连接执行工具，定义角色，沉淀可复用的工作方式。'
+                    : page.view === 'task'
+                      ? '跟踪这一次协作的目标、证据与决定。'
+                      : '每一份工作都有负责人、执行记录和明确的验收条件。'}
+                </p>
+              </div>
+              {state && (
+                <div className="heading-actions">
+                  <div className="dispatch-control">
+                    <span
+                      className={
+                        state.paused ? 'paused-caption' : dispatchAvailable ? 'running-caption' : 'off-caption'
+                      }
+                    >
+                      <span />
+                      {state.paused ? '派单已暂停' : dispatchAvailable ? '派单未暂停' : '派单入口未启用'}
+                    </span>
+                    <button
+                      className="button subtle small"
+                      disabled={busy}
+                      onClick={() =>
+                        void mutate(
+                          '/api/control/pause',
+                          { paused: !state.paused },
+                          state.paused
+                            ? dispatchAvailable
+                              ? '已恢复后续派单'
+                              : '已解除暂停，AI 派单仍未启用'
+                            : '后续派单已暂停，正在执行的任务会继续',
+                        )
+                      }
+                    >
+                      <Icon name={state.paused ? 'play' : 'pause'} size={15} />
+                      {state.paused ? '恢复派单' : '暂停派单'}
+                    </button>
+                  </div>
+                  {page.view === 'board' && (
+                    <button
+                      className="button primary"
+                      onClick={() => open(state.projects.length ? { type: 'task' } : { type: 'project' })}
+                    >
+                      <Icon name="plus" size={17} />
+                      {state.projects.length ? '新建任务' : '添加项目'}
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
+            {error && !modal && (
+              <div className="alert error" role="alert">
+                <div>{error}</div>
+                <button className="icon-button" aria-label="关闭错误提示" onClick={() => setError('')}>
+                  <Icon name="close" size={16} />
+                </button>
+              </div>
+            )}
+            {refreshError && !modal && (
+              <div className="alert warning" role="status">
+                <span>{refreshError}</span>
+                <button className="text-button" disabled={busy} onClick={() => void manualRefresh()}>
+                  重试刷新
+                </button>
+              </div>
+            )}
+            {pendingWrites.length > 0 &&
+              !modal &&
+              pendingWrites.map((item) => (
+                <div key={item.intentKey} className="alert warning" role="status">
+                  <span>
+                    未确认操作「{item.label}」是否已保存（{item.error}），系统已保留原请求编号，可跨页面安全重试。
+                  </span>
+                  <div className="button-row">
+                    <button
+                      className="button small subtle"
+                      disabled={busy}
+                      onClick={() => void mutate(item.path, item.body, item.success, { label: item.label })}
+                    >
+                      重试上次提交
+                    </button>
+                    <button
+                      className="text-button"
+                      disabled={busy}
+                      onClick={() => {
+                        clearPendingIntent(item.intentKey);
+                        setError('');
+                      }}
+                    >
+                      放弃本次重试
+                    </button>
+                  </div>
+                </div>
+              ))}
+            {notice && (
+              <div className="toast" role="status">
+                <Icon name="check" size={18} />
+                {notice}
+              </div>
+            )}
+            {state?.paused && (
+              <div className="alert warning">
+                <Icon name="pause" size={18} />
+                <span>
+                  {stopAll
+                    ? stopAll.retryableRuns > 0
+                      ? stopAll.intentActive
+                        ? `新任务、复核和重试暂不派发。停止范围仍包含 ${stopAll.retryableTasks} 个任务共 ${stopAll.retryableRuns} 条未结束执行可再次请求停止（新增复核不受此停止范围影响）。`
+                        : `新任务、复核和重试暂不派发。当前有 ${stopAll.retryableTasks} 个任务共 ${stopAll.retryableRuns} 条未结束执行可请求停止；已发送的执行仍需单独确认停止。`
+                      : stopAll.intentActive
+                        ? '新任务、复核和重试暂不派发。本轮停止范围内的执行已全部处理，新增复核不受先前停止范围影响。'
+                        : '新任务、复核和重试暂不派发。当前没有可停止的活动执行。'
+                    : '新任务、复核和重试暂不派发；如需停止范围内尚未结束的执行，可点击右侧按钮由服务端核对处理。'}
+                </span>
+                <button
+                  className="text-button"
+                  disabled={busy || (stopAll ? stopAll.retryableRuns === 0 : false)}
+                  title={stopAll && stopAll.retryableRuns === 0 ? '当前停止范围内没有未结束的执行需要停止' : undefined}
+                  onClick={() => {
+                    const confirmMessage = stopAll
+                      ? `向停止范围内的 ${stopAll.retryableTasks} 个任务共 ${stopAll.retryableRuns} 条未结束执行请求停止？其余未纳入停止范围的复核或没有未结束执行的任务不会被影响；已有改动保留，未确认结束的工作区继续占用。`
+                      : '由服务端核对当前停止范围内的未结束执行并请求停止？已有改动保留，未确认结束的工作区继续占用。';
+                    if (window.confirm(confirmMessage))
+                      void mutate('/api/control/stop-all', {}, (data) => {
+                        const affectedRuns =
+                          typeof data === 'object' &&
+                          data !== null &&
+                          'affectedRuns' in data &&
+                          typeof (data as { affectedRuns?: unknown }).affectedRuns === 'number'
+                            ? (data as { affectedRuns: number }).affectedRuns
+                            : null;
+                        if (affectedRuns === 0) return '当前停止范围内没有尚未结束的执行';
+                        if (affectedRuns !== null) {
+                          return `已对范围内的 ${affectedRuns} 条未结束执行发出停止请求，结束状态将逐项核对`;
+                        }
+                        return '已向停止范围内的任务发出停止请求，结束状态将逐项核对';
+                      });
+                  }}
+                >
+                  {stopAll
+                    ? stopAll.retryableRuns > 0
+                      ? `请求停止全部（${stopAll.retryableTasks} 个任务 / ${stopAll.retryableRuns} 条执行）`
+                      : '请求停止全部（0 项）'
+                    : '请求停止全部'}
+                </button>
+              </div>
+            )}
+            {state && !dispatchAvailable && page.view !== 'task' && (
+              <DispatchNotice onShowTools={page.view === 'board' ? () => go({ view: 'projects' }) : undefined} />
+            )}
+            {state && !online && !loading && (
+              <div className="callout warning">实时更新暂不可用。页面保留最近记录，你可以刷新查看最新状态。</div>
+            )}
+            {loading ? (
+              <div className="loading-state">
+                <span className="spinner" />
+                <h2>正在连接你的工作台</h2>
+                <p>读取项目、任务与执行记录…</p>
+              </div>
+            ) : !state ? (
               <section className="panel">
                 <Empty
-                  title="未找到该任务"
+                  title="暂时无法连接本地服务"
                   action={
-                    <button className="button primary" onClick={() => go({ view: 'board' })}>
-                      返回任务看板
+                    <button className="button primary" disabled={busy} onClick={() => void manualRefresh()}>
+                      重新连接
                     </button>
                   }
                 >
-                  任务可能不属于当前工作台，请从看板重新选择。
+                  请确认服务正在运行，并使用服务提供的本机地址打开页面。
                 </Empty>
               </section>
-            )
-          ) : (
-            <Board state={state} go={go} open={open} />
-          )}
-        </main>
+            ) : page.view === 'projects' ? (
+              <ProjectPage state={state} busy={busy} mutate={mutate} open={open} onError={setError} />
+            ) : page.view === 'task' ? (
+              task ? (
+                <TaskDetail
+                  key={task.id}
+                  state={state}
+                  task={task}
+                  focus={page.focus}
+                  busy={busy}
+                  mutate={mutate}
+                  openAccept={() => open({ type: 'accept', task })}
+                  openRework={() => open({ type: 'rework', task })}
+                  openContinueArtifact={() => open({ type: 'continue-artifact', task })}
+                  toProjects={() => go({ view: 'projects' })}
+                />
+              ) : (
+                <section className="panel">
+                  <Empty
+                    title="未找到该任务"
+                    action={
+                      <button className="button primary" onClick={() => go({ view: 'board' })}>
+                        返回任务看板
+                      </button>
+                    }
+                  >
+                    任务可能不属于当前工作台，请从看板重新选择。
+                  </Empty>
+                </section>
+              )
+            ) : (
+              <Board state={state} go={go} open={open} />
+            )}
+          </main>
+        </div>
+        {modal && state && (
+          <Modal
+            title={modalTitle}
+            close={() => {
+              if (!busy) setModal(null);
+            }}
+            error={error}
+          >
+            {modal.type === 'project' ? (
+              <ProjectForm state={state} busy={busy} mutate={mutate} done={() => setModal(null)} />
+            ) : modal.type === 'task' ? (
+              <TaskForm state={state} busy={busy} mutate={mutate} done={() => setModal(null)} />
+            ) : modal.type === 'profile' ? (
+              <ProfileForm
+                state={state}
+                busy={busy}
+                mutate={mutate}
+                done={() => setModal(null)}
+                profile={modal.profile}
+              />
+            ) : modal.type === 'rule' ? (
+              <RuleForm state={state} busy={busy} mutate={mutate} done={() => setModal(null)} rule={modal.rule} />
+            ) : modal.type === 'accept' ? (
+              <AcceptanceForm
+                state={state}
+                task={modal.task}
+                busy={busy}
+                mutate={mutate}
+                onRefresh={refresh}
+                clearError={() => setError('')}
+                done={() => setModal(null)}
+              />
+            ) : modal.type === 'continue-artifact' ? (
+              <ContinueArtifactForm
+                state={state}
+                task={modal.task}
+                busy={busy}
+                mutate={mutate}
+                done={() => setModal(null)}
+              />
+            ) : (
+              <ReworkForm state={state} task={modal.task} busy={busy} mutate={mutate} done={() => setModal(null)} />
+            )}
+          </Modal>
+        )}
       </div>
-      {modal && state && (
-        <Modal
-          title={modalTitle}
-          close={() => {
-            if (!busy) setModal(null);
-          }}
-          error={error}
-        >
-          {modal.type === 'project' ? (
-            <ProjectForm state={state} busy={busy} mutate={mutate} done={() => setModal(null)} />
-          ) : modal.type === 'task' ? (
-            <TaskForm state={state} busy={busy} mutate={mutate} done={() => setModal(null)} />
-          ) : modal.type === 'profile' ? (
-            <ProfileForm
-              state={state}
-              busy={busy}
-              mutate={mutate}
-              done={() => setModal(null)}
-              profile={modal.profile}
-            />
-          ) : modal.type === 'rule' ? (
-            <RuleForm state={state} busy={busy} mutate={mutate} done={() => setModal(null)} rule={modal.rule} />
-          ) : modal.type === 'accept' ? (
-            <AcceptanceForm
-              state={state}
-              task={modal.task}
-              busy={busy}
-              mutate={mutate}
-              onRefresh={refresh}
-              clearError={() => setError('')}
-              done={() => setModal(null)}
-            />
-          ) : modal.type === 'continue-artifact' ? (
-            <ContinueArtifactForm
-              state={state}
-              task={modal.task}
-              busy={busy}
-              mutate={mutate}
-              done={() => setModal(null)}
-            />
-          ) : (
-            <ReworkForm state={state} task={modal.task} busy={busy} mutate={mutate} done={() => setModal(null)} />
-          )}
-        </Modal>
-      )}
-    </div>
+    </PendingRequestIdContext.Provider>
   );
 }

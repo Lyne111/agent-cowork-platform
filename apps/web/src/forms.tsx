@@ -1,4 +1,4 @@
-import { useId, useRef, useState, type FormEvent } from 'react';
+import { createContext, useContext, useId, useRef, useState, type FormEvent } from 'react';
 import type { RoleProfile, RuleRevision, Task } from '../../../packages/protocol/src/index.js';
 import { newRequestId, type AppState } from './api.js';
 import { Field, kindLabels, providerLabels, roleLabels, scopeLabels } from './ui.js';
@@ -8,15 +8,49 @@ export type MutateResult =
   | { ok: true; refreshed: false; data: unknown; refreshError: string }
   | { ok: false; outcome: 'rejected' | 'unknown'; error: string; status?: number; code?: string };
 
+export type MutateOptions = { label?: string };
+
 export type Mutate = (
   path: string,
   body: unknown,
   success?: string | ((data: unknown) => string),
+  options?: MutateOptions,
 ) => Promise<MutateResult>;
 
-/** 锁定进行中的提交意图，并在结果未知时保留同一请求编号供安全重试。 */
+function canonicalize(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(canonicalize);
+  if (value && typeof value === 'object') {
+    const sorted: Record<string, unknown> = {};
+    for (const key of Object.keys(value as Record<string, unknown>).sort()) {
+      const entry = (value as Record<string, unknown>)[key];
+      if (entry !== undefined) sorted[key] = canonicalize(entry);
+    }
+    return sorted;
+  }
+  return value;
+}
+
+/** 生成对键顺序稳定的请求意图键（剔除 requestId），供跨路由/弹窗持久化同一请求编号。 */
+export function makeIntentKey(path: string, body: unknown): string {
+  if (body && typeof body === 'object' && !Array.isArray(body)) {
+    const { requestId: _ignored, ...rest } = body as Record<string, unknown>;
+    return `${path}::${JSON.stringify(canonicalize(rest))}`;
+  }
+  return `${path}::${JSON.stringify(canonicalize(body))}`;
+}
+
+export type PendingRequestIdStore = {
+  getRequestId: (intentKey: string) => string;
+  clearIntent: (intentKey: string) => void;
+};
+
+export const PendingRequestIdContext = createContext<PendingRequestIdStore | null>(null);
+
+/** 锁定进行中的提交意图，并在外层持久化请求编号，避免切换页面或关闭弹窗后丢失。 */
 export function useIdempotentIntent() {
-  const intentRef = useRef<{ key: string; requestId: string } | null>(null);
+  const store = useContext(PendingRequestIdContext);
+  const localMapRef = useRef<Map<string, string>>(new Map());
+  const lastKeyRef = useRef<string | null>(null);
   const submittingRef = useRef(false);
 
   function begin(): boolean {
@@ -29,16 +63,24 @@ export function useIdempotentIntent() {
     submittingRef.current = false;
   }
 
-  function requestIdForPayload(payload: unknown): string {
-    const key = JSON.stringify(payload);
-    if (!intentRef.current || intentRef.current.key !== key) {
-      intentRef.current = { key, requestId: newRequestId() };
+  function requestIdForPayload(path: string, payload: unknown): string {
+    const key = makeIntentKey(path, payload);
+    lastKeyRef.current = key;
+    if (store) return store.getRequestId(key);
+    let existing = localMapRef.current.get(key);
+    if (!existing) {
+      existing = newRequestId();
+      localMapRef.current.set(key, existing);
     }
-    return intentRef.current.requestId;
+    return existing;
   }
 
-  function clear(): void {
-    intentRef.current = null;
+  function clear(key?: string): void {
+    const targetKey = key ?? lastKeyRef.current;
+    if (!targetKey) return;
+    if (store) store.clearIntent(targetKey);
+    else localMapRef.current.delete(targetKey);
+    if (targetKey === lastKeyRef.current) lastKeyRef.current = null;
   }
 
   return { begin, end, requestIdForPayload, clear };
@@ -192,9 +234,10 @@ export function ProfileForm({ state, busy, mutate, done, profile }: Common & { p
         instructions,
         enabled,
       };
+      const path = '/api/profiles';
       const result = await mutate(
-        '/api/profiles',
-        { ...payload, requestId: intent.requestIdForPayload(payload) },
+        path,
+        { ...payload, requestId: intent.requestIdForPayload(path, payload) },
         '角色档案已保存',
       );
       if (result.ok) {
@@ -302,9 +345,10 @@ export function RuleForm({ state, busy, mutate, done, rule }: Common & { rule?: 
         source,
         confirmed: true,
       };
+      const path = '/api/rules';
       const result = await mutate(
-        '/api/rules',
-        { ...payload, requestId: intent.requestIdForPayload(payload) },
+        path,
+        { ...payload, requestId: intent.requestIdForPayload(path, payload) },
         '规则新版本已保存，后续执行采用',
       );
       if (result.ok) {
@@ -488,9 +532,10 @@ export function TaskForm({ state, busy, mutate, done }: Common) {
     setSubmitting(true);
     try {
       const payload = { projectId, title, goal, criteria, ownerId, reviewerIds };
+      const path = '/api/tasks';
       const result = await mutate(
-        '/api/tasks',
-        { ...payload, requestId: intent.requestIdForPayload(payload) },
+        path,
+        { ...payload, requestId: intent.requestIdForPayload(path, payload) },
         '任务已创建，可在详情中检查流程并启动',
       );
       if (result.ok) {
@@ -610,9 +655,10 @@ export function ReworkForm({ state, task, busy, mutate, done }: Common & { task:
     setSubmitting(true);
     try {
       const payload = { version: task.version, goal, criteria, ownerId };
+      const path = `/api/tasks/${task.id}/rework`;
       const result = await mutate(
-        `/api/tasks/${task.id}/rework`,
-        { ...payload, requestId: intent.requestIdForPayload(payload) },
+        path,
+        { ...payload, requestId: intent.requestIdForPayload(path, payload) },
         '返工要求已保存，新一轮执行需重新启动',
       );
       if (result.ok) {

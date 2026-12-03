@@ -687,10 +687,11 @@ export function TaskDetail({
     const submittedText = comment;
     setCommentSubmitting(true);
     try {
+      const path = `/api/tasks/${task.id}/comment`;
       const payload = { text: submittedText };
       const result = await mutate(
-        `/api/tasks/${task.id}/comment`,
-        { ...payload, requestId: commentIntent.requestIdForPayload(payload) },
+        path,
+        { ...payload, requestId: commentIntent.requestIdForPayload(path, payload) },
         '讨论记录已保存',
       );
       if (result.ok) {
@@ -709,10 +710,11 @@ export function TaskDetail({
     if (!startIntent.begin()) return;
     setStartSubmitting(true);
     try {
+      const path = `/api/tasks/${task.id}/start`;
       const payload = { version: task.version };
       const result = await mutate(
-        `/api/tasks/${task.id}/start`,
-        { ...payload, requestId: startIntent.requestIdForPayload(payload) },
+        path,
+        { ...payload, requestId: startIntent.requestIdForPayload(path, payload) },
         '已请求启动，执行状态以工具回执为准',
       );
       if (result.ok || result.outcome === 'rejected') {
@@ -1304,10 +1306,11 @@ export function AcceptanceForm({
     if (stale || notAwaiting || !intent.begin()) return;
     setSubmitting(true);
     try {
+      const path = `/api/tasks/${targetTask.id}/accept`;
       const payload = { version: targetTask.version, artifactId: targetTask.artifactId, comment };
       const result = await mutate(
-        `/api/tasks/${targetTask.id}/accept`,
-        { ...payload, requestId: intent.requestIdForPayload(payload) },
+        path,
+        { ...payload, requestId: intent.requestIdForPayload(path, payload) },
         '已验收指定成果版本',
       );
       if (result.ok) {
@@ -1407,10 +1410,11 @@ export function ContinueArtifactForm({
     if (!task.artifactId || !intent.begin()) return;
     setSubmitting(true);
     try {
+      const path = `/api/tasks/${encodeURIComponent(task.id)}/continue-artifact`;
       const payload = { version: task.version, artifactId: task.artifactId };
       const result = await mutate(
-        `/api/tasks/${encodeURIComponent(task.id)}/continue-artifact`,
-        { requestId: intent.requestIdForPayload(payload), ...payload },
+        path,
+        { requestId: intent.requestIdForPayload(path, payload), ...payload },
         '已核对当前成果并解除此次错误冻结，可继续处理缺失的复核意见',
       );
       if (result.ok) {
