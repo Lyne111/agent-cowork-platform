@@ -79,6 +79,14 @@ export class Store {
   eventsAfter(seq: number): Event[] {
     return (this.db.prepare('SELECT seq,data FROM events WHERE seq>? ORDER BY seq').all(seq) as { seq: number; data: string }[]).map(row => ({ ...JSON.parse(row.data), seq: row.seq } as Event));
   }
+  hasPendingRequest(runId: string): boolean {
+    return !!this.db.prepare(`
+      SELECT 1 FROM approvals WHERE run_id = ? AND json_extract(data, '$.status') = 'pending'
+      UNION ALL
+      SELECT 1 FROM questions WHERE run_id = ? AND json_extract(data, '$.status') = 'pending'
+      LIMIT 1
+    `).get(runId, runId);
+  }
   setting<T>(key: string, fallback: T): T {
     const row = this.db.prepare('SELECT value FROM settings WHERE key=?').get(key) as { value: string } | undefined;
     return row ? JSON.parse(row.value) as T : fallback;

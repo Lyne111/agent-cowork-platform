@@ -79,6 +79,37 @@ test('stop freezes dispatch, retains locks until tool confirmation, and prevents
   f.core.requestStop(lateTask.id);f.finish(lateRun);assert.throws(()=>f.artifact(lateRun),{code:'STALE_RUN'});
 });
 
+test('global stop only freezes tasks with unfinished runs and reuses the same intent', t => {
+  const f = fixture(t);
+  const pending = f.task();
+  const completedRun = f.queue(f.task());
+  f.core.claimNext();
+  f.finish(completedRun);
+  f.artifact(completedRun);
+  const ready = f.core.getTask(completedRun.taskId);
+  assert.equal(ready.status, 'awaiting_acceptance');
+
+  const uncertain = f.queue(f.task());
+  f.core.claimNext();
+  f.restart();
+  const sending = f.queue(f.task());
+  assert.equal(f.core.claimNext()?.id, sending.id);
+  const queued = f.queue(f.task());
+
+  f.core.stopAll();
+  assert.equal(f.core.getRun(queued.id).status, 'stopped');
+  assert.equal(f.core.getRun(sending.id).status, 'stopping');
+  assert.equal(f.core.getRun(uncertain.id).status, 'unverified');
+  assert.equal(f.core.claimNext(), null);
+  const stopped = f.core.snapshot();
+  f.core.stopAll();
+  assert.deepEqual(f.core.snapshot(), stopped);
+  f.core.setPaused(false);
+  assert.deepEqual(f.core.getTask(pending.id), pending);
+  assert.deepEqual(f.core.getTask(ready.id), ready);
+  assert.equal(f.core.claimNext(), null);
+});
+
 test('cancel intent stays blocked until original execution ends; unsent runs cancel immediately',t=>{
   const f=fixture(t);const task=f.task();const run=f.queue(task);f.core.claimNext();f.core.requestStop(task.id,true);
   assert.equal(f.core.getTask(task.id).status,'blocked');f.core.confirmResult({runId:run.id,status:'stopped',evidence:'Confirmed process exit'});assert.equal(f.core.getTask(task.id).status,'cancelled');
@@ -89,7 +120,12 @@ test('fixed artifact reviews lead to user-only acceptance; model objections are 
   const f=fixture(t);const task=f.task(['harness-reviewer','antigravity-checker']);const run=f.queue(task);f.core.claimNext();f.finish(run);const artifact=f.artifact(run);
   assert.equal(f.core.getTask(task.id).status,'running');
   for(const profileId of task.reviewerIds) {
-    const review=f.core.enqueueReview({requestId:f.req(),taskId:task.id,profileId,artifactId:artifact.id,workspacePath:join(f.dir,profileId)});assert.equal(review.context.artifactId,artifact.id);assert.equal(review.context.decisions.length,0);f.core.claimNext();f.finish(review);
+    const review = f.core.claimNext()!;
+    assert.equal(review.profileId, profileId);
+    assert.equal(review.workspacePath, join(artifact.path, 'snapshot'));
+    assert.equal(review.context.artifactId, artifact.id);
+    assert.equal(review.context.decisions.length, 0);
+    f.finish(review);
     f.core.addReview({runId:review.id,artifactId:artifact.id,verdict:'changes_requested',text:'Check quoted fields before accepting.'});
   }
   const ready=f.core.getTask(task.id);assert.equal(ready.status,'awaiting_acceptance');
@@ -99,7 +135,10 @@ test('fixed artifact reviews lead to user-only acceptance; model objections are 
 });
 
 test('rework invalidates old pages and events; review skips require an explicit user record',t=>{
-  const f=fixture(t);const task=f.task(['harness-reviewer']);const run=f.queue(task);f.core.claimNext();f.finish(run);const oldArtifact=f.artifact(run);
+  const f=fixture(t);const task=f.task(['harness-reviewer']);const run=f.queue(task);f.core.claimNext();f.finish(run);
+  const reviewer = f.core.getProfile('harness-reviewer');
+  f.core.saveProfile({ ...reviewer, expectedVersion: reviewer.version, enabled: false });
+  const oldArtifact=f.artifact(run);
   f.core.skipReview({taskId:task.id,profileId:'harness-reviewer',artifactId:oldArtifact.id,reason:'Manual review performed separately',expectedVersion:f.core.getTask(task.id).version});
   const oldPage=f.core.getTask(task.id);assert.equal(oldPage.status,'awaiting_acceptance');
   const rework=f.core.reworkTask({requestId:f.req(),taskId:task.id,expectedVersion:oldPage.version});const next=f.queue(rework);f.core.claimNext();
@@ -107,6 +146,21 @@ test('rework invalidates old pages and events; review skips require an explicit 
   assert.equal(f.core.getTask(task.id).status,'running');assert.equal(f.core.getRun(next.id).status,'sending');
   assert.throws(()=>f.core.acceptTask({requestId:f.req(),taskId:task.id,artifactId:oldArtifact.id,expectedVersion:oldPage.version}),{code:'STALE_VERSION'});
   assert.equal(f.core.snapshot().reviews[0]?.skipped,true);
+});
+
+test('artifact registration rolls back if a review command cannot be persisted', t => {
+  const f = fixture(t);
+  const task = f.task(['harness-reviewer', 'antigravity-checker']);
+  const run = f.queue(task);
+  f.core.claimNext();
+  f.finish(run);
+  f.core.createTask({ requestId: `review:${run.id}:antigravity-checker`, projectId: task.projectId,
+    title: 'Existing command', goal: 'Keep original', criteria: 'Unchanged', ownerId: 'codex-implementer' });
+  assert.throws(() => f.artifact(run), { code: 'REQUEST_CONFLICT' });
+  const state = f.core.snapshot();
+  assert.equal(state.artifacts.length, 0);
+  assert.equal(state.runs.length, 1);
+  assert.equal(f.core.getTask(task.id).artifactId, null);
 });
 
 test('scoped rule revisions do not leak through reusable roles or mutate active contexts',t=>{
@@ -128,6 +182,32 @@ test('native request deduplication, answer types, actor checks and stale request
   const question=f.core.addQuestion({runId:run.id,nativeId:'q1',prompt:'Which delimiter?'});f.core.answerQuestion(question.id,'Comma');
   const pending=f.core.addQuestion({runId:run.id,nativeId:'q2',prompt:'Continue?'});f.restart();assert.equal(f.core.snapshot().questions.find(q=>q.id===pending.id)?.status,'expired');assert.throws(()=>f.core.answerQuestion(pending.id,'yes'),{code:'REQUEST_EXPIRED'});
 });
+
+for (const first of ['question', 'approval'] as const) {
+  test(`a run resumes after the last pending request (${first} answered first)`, t => {
+    const f = fixture(t);
+    const run = f.queue(f.task());
+    f.core.claimNext();
+    const question = f.core.addQuestion({ runId: run.id, nativeId: 'question', prompt: 'Which label?' });
+    const approval = f.core.addApproval({ runId: run.id, nativeId: 'approval', kind: 'file', prompt: 'Save?', options: ['yes', 'no'] });
+    const other = f.queue(f.task());
+    f.core.claimNext();
+    f.core.addQuestion({ runId: other.id, nativeId: 'question', prompt: 'Another task?' });
+    const answer = {
+      question: () => f.core.answerQuestion(question.id, 'blue'),
+      approval: () => f.core.answerApproval(approval.id, 'yes'),
+    };
+    answer[first]();
+    assert.equal(f.core.getRun(run.id).status, 'waiting_user');
+    answer[first === 'question' ? 'approval' : 'question']();
+    assert.equal(f.core.getRun(run.id).status, 'running');
+    assert.equal(f.core.getRun(other.id).status, 'waiting_user');
+    assert.throws(answer[first], { code: 'REQUEST_EXPIRED' });
+    f.restart();
+    assert.equal(f.core.getRun(run.id).status, 'unverified');
+    assert.equal(f.core.snapshot().questions.find(q => q.id === question.id)?.status, 'answered');
+  });
+}
 
 test('verified recovery can track the original run while explicit stop freezes remain intact',t=>{
   const f=fixture(t);const task=f.task();const run=f.queue(task);f.core.claimNext();

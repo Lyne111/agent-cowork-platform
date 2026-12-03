@@ -1,12 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync, spawn } from 'node:child_process';
+import { execFileSync, fork, spawn } from 'node:child_process';
+import { once } from 'node:events';
 import { chmod, mkdtemp, mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { buildServer } from '../../apps/server/src/index.js';
 import { Scheduler, type RuntimeAdapter } from '../../apps/server/src/scheduler.js';
+import { captureArtifact, createTaskWorkspace } from '../../packages/workspace/src/index.js';
 
 const host = '127.0.0.1:3210';
 const origin = `http://${host}`;
@@ -32,6 +34,46 @@ async function removeFixture(root: string) {
   await unlock(root);
   await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
 }
+async function pairHeaders(server: Awaited<ReturnType<typeof buildServer>>, address = host) {
+  const base = { host: address, origin: `http://${address}`, 'content-type': 'application/json' };
+  const response = await server.app.inject({ method: 'POST', url: '/api/session/pair', headers: base, payload: { code: server.issuePairingCode() } });
+  assert.equal(response.statusCode, 200);
+  const { token, csrfToken } = response.json();
+  return { ...base, authorization: `Bearer ${token}`, 'x-csrf-token': csrfToken as string };
+}
+
+test('headless CLI pairs through its parent IPC channel and keeps codes out of redirected logs', { timeout: 25_000 }, async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'acw-private-launch-'));
+  const port = await freePort();
+  const origin = `http://127.0.0.1:${port}`;
+  const child = fork('apps/server/src/main.ts', ['--pairing-ipc'], {
+    execArgv: ['--import', 'tsx'], stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
+    env: { ...process.env, AGENT_COWORK_DATA_DIR: dir, AGENT_COWORK_PORT: String(port) },
+  });
+  let output = '';
+  child.stdout!.on('data', chunk => { output += chunk; });
+  child.stderr!.on('data', chunk => { output += chunk; });
+  const closed = once(child, 'close');
+  async function readCode() {
+    const [message] = await once(child, 'message', { signal: AbortSignal.timeout(10_000) });
+    assert.equal(message.type, 'pairing-code');
+    assert.equal(typeof message.code === 'string' && /^\d{8}$/.test(message.code), true);
+    return message.code as string;
+  }
+  try {
+    const first = await readCode();
+    const next = readCode();
+    child.send({ type: 'request-pairing-code' });
+    const code = await next;
+    const response = await fetch(`${origin}/api/session/pair`, { method: 'POST', headers: { origin, 'content-type': 'application/json' }, body: JSON.stringify({ code }) });
+    assert.equal(response.status, 200);
+    assert.equal(output.includes(first) || output.includes(code), false);
+  } finally {
+    child.kill('SIGTERM');
+    await closed;
+    await removeFixture(dir);
+  }
+});
 async function fixture(runtimes?: Parameters<typeof buildServer>[0]['runtimes']) {
   const root = await mkdtemp(join(tmpdir(), 'acw-http-'));
   const projectPath = join(root, '中文 project');
@@ -40,13 +82,198 @@ async function fixture(runtimes?: Parameters<typeof buildServer>[0]['runtimes'])
   await writeFile(join(projectPath, 'README.md'), 'Committed baseline\n');
   git(projectPath, 'add', '.'); git(projectPath, 'commit', '-m', 'baseline');
   const server = await buildServer({ dataDir: join(root, 'data'), probe: async () => [], runtimes });
-  const session = await server.app.inject({ method: 'GET', url: '/api/session', headers: { host } });
-  const cookie = String(session.headers['set-cookie']).split(';')[0];
-  const csrf = session.json().csrfToken;
-  const headers = { host, origin, cookie, 'x-csrf-token': csrf, 'content-type': 'application/json' };
+  const headers = await pairHeaders(server);
   const post = (url: string, payload: Record<string, unknown>) => server.app.inject({ method: 'POST', url, headers, payload });
-  return { ...server, root, projectPath, cookie, csrf, headers, post, async cleanup() { await server.app.close(); await removeFixture(root); } };
+  return { ...server, root, projectPath, headers, post, async cleanup() { await server.app.close(); await removeFixture(root); } };
 }
+
+// Recreate v0.2.0's durable checkpoint after artifact registration, before any review was queued.
+async function legacyHandoff(f: Awaited<ReturnType<typeof fixture>>) {
+  const baseCommit = git(f.projectPath, 'rev-parse', 'HEAD');
+  const project = f.core.addProject({ name: '恢复样本', path: f.projectPath, baseCommit });
+  const task = f.core.createTask({ requestId: 'create', title: '修改说明', projectId: project.id, goal: '交付说明', criteria: '复核',
+    ownerId: 'codex-implementer', reviewerIds: ['harness-reviewer', 'antigravity-checker'] });
+  const workspace = await createTaskWorkspace(project.path, baseCommit, join(f.dataDir, 'workspaces'), 'legacy');
+  const run = f.core.enqueueTask({ requestId: 'start', taskId: task.id, expectedVersion: task.version, workspacePath: workspace.path });
+  assert.equal(f.core.claimNext()?.id, run.id);
+  await writeFile(join(workspace.path, 'result.txt'), 'fixture result');
+  f.core.confirmResult({ runId: run.id, status: 'succeeded', evidence: 'Fixture finished writing.' });
+  const snapshot = await captureArtifact({ workspacePath: workspace.path, baseCommit, artifactRoot: join(f.dataDir, 'artifacts'), artifactId: 'on-disk', runId: run.id });
+  for (const id of task.reviewerIds) {
+    const profile = f.core.getProfile(id);
+    f.core.saveProfile({ ...profile, expectedVersion: profile.version, enabled: false });
+  }
+  const artifact = f.core.addArtifact({ runId: run.id, baseCommit, path: snapshot.path, hash: snapshot.artifactHash,
+    files: snapshot.manifest, diff: await readFile(snapshot.diffPath, 'utf8'), summary: '说明' }, snapshot.snapshotPath);
+  return { task, run, artifact, snapshot };
+}
+
+for (const alreadyQueued of [0, 1]) {
+  test(`startup fills a legacy handoff with ${alreadyQueued} review(s) queued exactly once`, async () => {
+    const f = await fixture();
+    try {
+      const { task, run, artifact, snapshot } = await legacyHandoff(f);
+      for (const id of task.reviewerIds) {
+        const profile = f.core.getProfile(id);
+        f.core.saveProfile({ ...profile, expectedVersion: profile.version, enabled: true });
+      }
+      for (const profileId of task.reviewerIds.slice(0, alreadyQueued)) {
+        f.core.enqueueReview({ requestId: `review:${run.id}:${profileId}`, taskId: task.id, profileId, artifactId: artifact.id, workspacePath: snapshot.snapshotPath });
+      }
+      await f.app.close();
+      let initialIds: string[] | undefined;
+      for (let i = 0; i < 2; i++) {
+        const reopened = await buildServer({ dataDir: f.dataDir, probe: async () => [] });
+        try {
+          await reopened.scheduler.idle();
+          const state = reopened.core.snapshot();
+          assert.equal(state.artifacts.length, 1);
+          assert.equal(state.artifacts[0].hash, artifact.hash);
+          const reviews = state.runs.filter(item => item.role === 'review');
+          assert.deepEqual(reviews.map(item => item.profileId), task.reviewerIds);
+          assert(reviews.every(item => item.workspacePath === snapshot.snapshotPath && item.status === 'queued'));
+          assert.deepEqual(state.commands.filter(c => c.kind === 'enqueue_review').map(c => c.id), task.reviewerIds.map(id => `review:${run.id}:${id}`));
+          const ids = reviews.map(item => item.id);
+          if (initialIds) assert.deepEqual(ids, initialIds);
+          initialIds = ids;
+        } finally { await reopened.app.close(); }
+      }
+    } finally { await f.cleanup(); }
+  });
+}
+
+test('re-enabling a reviewer fills only outstanding work, and a damaged snapshot cannot dispatch', async () => {
+  const f = await fixture();
+  try {
+    const { task, artifact, snapshot } = await legacyHandoff(f);
+    const [skip, resume] = task.reviewerIds;
+    f.core.skipReview({ taskId: task.id, profileId: skip, artifactId: artifact.id, reason: '人工检查', expectedVersion: f.core.getTask(task.id).version });
+    const profile = f.core.getProfile(resume);
+    const changed = await f.post('/api/profiles', { id: resume, name: profile.name, role: profile.role, provider: profile.provider,
+      expectedVersion: profile.version, enabled: true });
+    assert.equal(changed.statusCode, 200);
+    await f.scheduler.idle();
+    assert.deepEqual(f.core.snapshot().runs.filter(r => r.role === 'review').map(r => r.profileId), [resume]);
+    await rm(snapshot.diffPath, { force: true }).catch(async () => { await chmod(snapshot.diffPath, 0o600); await rm(snapshot.diffPath); });
+    await f.app.close();
+    const reopened = await buildServer({ dataDir: f.dataDir, probe: async () => [] });
+    try {
+      assert.equal(reopened.core.getTask(task.id).freezeReason, 'error');
+      assert.equal(reopened.core.snapshot().runs.find(r => r.role === 'review')?.status, 'stopped');
+      assert.equal(reopened.core.snapshot().reviews.length, 1);
+      assert(reopened.core.eventsAfter(0).some(e => e.type === 'task.blocked' && e.text.includes('复核交接失败')));
+    } finally { await reopened.app.close(); }
+  } finally { await f.cleanup(); }
+});
+
+test('startup reports a finished writer without a registered artifact and allows explicit rework', async () => {
+  const f = await fixture();
+  try {
+    const project = f.core.addProject({ name: '恢复', path: f.projectPath, baseCommit: git(f.projectPath, 'rev-parse', 'HEAD') });
+    const task = f.core.createTask({ requestId: 'task', projectId: project.id, title: 'note', goal: 'edit', criteria: 'review', ownerId: 'codex-implementer' });
+    const run = f.core.enqueueTask({ requestId: 'start', taskId: task.id, expectedVersion: task.version, workspacePath: join(f.dataDir, 'workspaces', 'lost') });
+    f.core.claimNext();
+    f.core.confirmResult({ runId: run.id, status: 'succeeded', evidence: 'Original result' });
+    await f.app.close();
+    const reopened = await buildServer({ dataDir: f.dataDir, probe: async () => [] });
+    try {
+      assert.equal(reopened.core.getRun(run.id).evidence, 'Original result');
+      const blocked = reopened.core.getTask(task.id);
+      assert.equal(blocked.freezeReason, 'error');
+      assert.equal(reopened.core.snapshot().runs.length, 1);
+      assert.equal(reopened.core.reworkTask({ requestId: 'rework', taskId: task.id, expectedVersion: blocked.version }).flow, 2);
+    } finally { await reopened.app.close(); }
+  } finally { await f.cleanup(); }
+});
+
+test('a completed review missing its verdict stays available for manual resolution after restart', async () => {
+  const f = await fixture();
+  try {
+    const { task, artifact, snapshot, run } = await legacyHandoff(f);
+    const [reviewer, other] = task.reviewerIds;
+    const profile = f.core.getProfile(reviewer);
+    f.core.saveProfile({ ...profile, expectedVersion: profile.version, enabled: true });
+    f.core.enqueueReview({ requestId: `review:${run.id}:${reviewer}`, taskId: task.id, profileId: reviewer, artifactId: artifact.id, workspacePath: snapshot.snapshotPath });
+    const review = f.core.claimNext()!;
+    f.core.confirmResult({ runId: review.id, status: 'succeeded', evidence: 'Review process ended.' });
+    f.core.skipReview({ taskId: task.id, profileId: other, artifactId: artifact.id, expectedVersion: f.core.getTask(task.id).version, reason: '手动检查' });
+    await f.app.close();
+    const reopened = await buildServer({ dataDir: f.dataDir, probe: async () => [] });
+    try {
+      const blocked = reopened.core.getTask(task.id);
+      assert.equal(blocked.status, 'blocked');
+      assert.equal(reopened.core.snapshot().runs.length, 2);
+      reopened.core.skipReview({ taskId: task.id, profileId: reviewer, artifactId: artifact.id, expectedVersion: blocked.version, reason: '已核对缺失意见' });
+      assert.equal(reopened.core.getTask(task.id).status, 'awaiting_acceptance');
+    } finally { await reopened.app.close(); }
+  } finally { await f.cleanup(); }
+});
+
+test('a live review with no verdict leaves other reviewers and manual resolution available', async () => {
+  const runtime: RuntimeAdapter = {
+    supports: () => true,
+    async submit(run, events) {
+      events.accepted();
+      if (run.profileId === 'antigravity-checker') {
+        return { status: 'succeeded', evidence: 'Finished the check.', review: { verdict: 'pass', text: 'Checked.' } };
+      }
+      return { status: 'succeeded', evidence: 'Native work finished.' };
+    },
+    async cancel() {},
+  };
+  const f = await fixture({ codex: runtime, antigravity: runtime, 'deepseek-harness': runtime });
+  try {
+    const project = (await f.post('/api/projects', { name: '复核事项', path: f.projectPath })).json();
+    const task = f.core.createTask({ requestId: 'manual', projectId: project.id, title: '复核资料', goal: '核对基线文件',
+      criteria: '两人复核', ownerId: 'codex-implementer', reviewerIds: ['harness-reviewer', 'antigravity-checker'] });
+    assert.equal((await f.post(`/api/tasks/${task.id}/start`, { requestId: 'start', version: task.version })).statusCode, 200);
+    await f.scheduler.idle();
+    const state = f.core.snapshot();
+    const blocked = f.core.getTask(task.id);
+    assert.equal(blocked.status, 'blocked');
+    assert.equal(blocked.frozen, false);
+    assert.equal(state.reviews.length, 1);
+    assert.equal(state.reviews[0].profileId, 'antigravity-checker');
+    assert.equal(state.runs.filter(run => run.status === 'succeeded').length, 3);
+    assert(state.events.some(event => event.type === 'review.missing_verdict'));
+    const skipped = await f.post(`/api/tasks/${task.id}/skip-review`, {
+      version: blocked.version, artifactId: blocked.artifactId, profileId: 'harness-reviewer', reason: '人工核对完成',
+    });
+    assert.equal(skipped.statusCode, 200);
+    assert.equal(f.core.getTask(task.id).status, 'awaiting_acceptance');
+  } finally { await f.cleanup(); }
+});
+
+test('global stop during artifact capture preserves the result and defers the new review until resume', async () => {
+  const f = await fixture();
+  let reviews = 0;
+  const runtime: RuntimeAdapter = {
+    supports: () => true,
+    async submit(run, callbacks) {
+      callbacks.accepted();
+      if (run.role === 'implement') return { status: 'succeeded', evidence: 'Fixture finished.' };
+      reviews++;
+      return { status: 'succeeded', evidence: 'Review finished.', review: { verdict: 'pass', text: 'Checked.' } };
+    },
+    async cancel() { assert.fail('Terminal writer must not be cancelled.'); },
+  };
+  const scheduler: Scheduler = new Scheduler(f.core, f.dataDir, { codex: runtime, 'deepseek-harness': runtime }, {
+    capture: async input => { assert.deepEqual(await scheduler.stopAll(), []); return captureArtifact(input); },
+  });
+  try {
+    const project = f.core.addProject({ name: '项目', path: f.projectPath, baseCommit: git(f.projectPath, 'rev-parse', 'HEAD') });
+    const task = f.core.createTask({ requestId: 'create', projectId: project.id, title: 'task', goal: 'goal', criteria: 'review', ownerId: 'codex-implementer', reviewerIds: ['harness-reviewer'] });
+    f.core.enqueueTask({ requestId: 'start', taskId: task.id, expectedVersion: task.version, workspacePath: join(f.dataDir, 'workspaces', 'capture') });
+    scheduler.kick(); await scheduler.idle();
+    assert.equal(f.core.snapshot().artifacts.length, 1);
+    assert.equal(f.core.snapshot().runs.at(-1)?.status, 'queued');
+    assert.equal(reviews, 0);
+    f.core.setPaused(false);
+    scheduler.kick(); await scheduler.idle();
+    assert.equal(reviews, 1);
+    assert.equal(f.core.getTask(task.id).status, 'awaiting_acceptance');
+  } finally { await scheduler.close(); await f.cleanup(); }
+});
 
 test('API protects session bootstrap, Host, Origin, CSRF and malformed tokens', async () => {
   const f = await fixture();
@@ -56,11 +283,11 @@ test('API protects session bootstrap, Host, Origin, CSRF and malformed tokens', 
     for (const headers of [{ host: 'evil.example:3210' }, { host, origin: 'https://evil.example' }, { host, 'sec-fetch-site': 'cross-site' }]) {
       assert.equal((await f.app.inject({ method: 'GET', url: '/api/session', headers })).statusCode, 403);
     }
-    const malformedCookie = await f.app.inject({ method: 'GET', url: '/api/state', headers: { host, cookie: `acw_session=${'你'.repeat(64)}` } });
-    assert.equal(malformedCookie.statusCode, 401);
+    const malformedToken = await f.app.inject({ method: 'GET', url: '/api/state', headers: { host, authorization: `Bearer ${'你'.repeat(64)}` } });
+    assert.equal(malformedToken.statusCode, 401);
     const malformedCsrf = await f.app.inject({ method: 'POST', url: '/api/control/pause', headers: { ...f.headers, 'x-csrf-token': '你'.repeat(64) }, payload: { paused: true } });
     assert.equal(malformedCsrf.statusCode, 403);
-    const noOrigin = await f.app.inject({ method: 'POST', url: '/api/control/pause', headers: { host, cookie: f.cookie, 'x-csrf-token': f.csrf }, payload: { paused: true } });
+    const noOrigin = await f.app.inject({ method: 'POST', url: '/api/control/pause', headers: { host, authorization: f.headers.authorization, 'x-csrf-token': f.headers['x-csrf-token'] }, payload: { paused: true } });
     assert.equal(noOrigin.statusCode, 403);
     assert.equal((await f.post('/api/control/pause', { paused: true, actor: 'agent' })).statusCode, 400);
     assert.equal((await f.post('/api/control/pause', { paused: true })).statusCode, 200);
@@ -118,7 +345,7 @@ test('injected fixture executes actual worktree, captures fixed artifacts, two r
     assert.equal(finished.status, 'awaiting_acceptance', JSON.stringify(state.events));
     assert.equal(state.artifacts.length, 1); assert.equal(state.reviews.length, 2);
     assert.equal(git(f.projectPath, 'status', '--porcelain'), '');
-    const downloaded = await f.app.inject({ method: 'GET', url: `/api/artifacts/${finished.artifactId}/file?path=result.txt`, headers: { host, cookie: f.cookie } });
+    const downloaded = await f.app.inject({ method: 'GET', url: `/api/artifacts/${finished.artifactId}/file?path=result.txt`, headers: f.headers });
     assert.equal(downloaded.statusCode, 200); assert.equal(downloaded.body, '可检查的成果\n');
     const stale = await f.post(`/api/tasks/${task.id}/accept`, { requestId: 'bad-accept', version: task.version, artifactId: finished.artifactId });
     assert.equal(stale.statusCode, 409);
@@ -141,8 +368,7 @@ test('data directories cannot overlap agent projects; durable user changes survi
     assert.equal(reopened.core.snapshot().paused, true);
     await reopened.app.close(); reopened = undefined;
     overlap = await buildServer({ dataDir: join(f.projectPath, '..app-data'), probe: async () => [] });
-    const session = await overlap.app.inject({ method: 'GET', url: '/api/session', headers: { host } });
-    const response = await overlap.app.inject({ method: 'POST', url: '/api/projects', headers: { host, origin, cookie: String(session.headers['set-cookie']).split(';')[0], 'x-csrf-token': session.json().csrfToken }, payload: { name: '拒绝重叠', path: f.projectPath } });
+    const response = await overlap.app.inject({ method: 'POST', url: '/api/projects', headers: await pairHeaders(overlap), payload: { name: '拒绝重叠', path: f.projectPath } });
     assert.equal(response.statusCode, 400);
     assert.equal(response.json().code, 'DATA_DIRECTORY_OVERLAP');
   } finally {
@@ -268,9 +494,8 @@ test('SSE resumes after a persisted sequence and active streams close with the s
     const previous = server.core.eventsAfter(0).at(-1)!;
     const next = server.core.comment(task.id, '下一条持久事件');
     await server.app.listen({ host: '127.0.0.1', port });
-    const session = await fetch(`http://127.0.0.1:${port}/api/session`);
-    const cookie = session.headers.get('set-cookie')!.split(';')[0]; await session.json();
-    const response = await fetch(`http://127.0.0.1:${port}/api/events`, { headers: { cookie, 'Last-Event-ID': String(previous.seq) }, signal: abort.signal });
+    const auth = await pairHeaders(server, `127.0.0.1:${port}`);
+    const response = await fetch(`http://127.0.0.1:${port}/api/events`, { headers: { authorization: auth.authorization, 'Last-Event-ID': String(previous.seq) }, signal: abort.signal });
     assert.equal(response.status, 200);
     const reader = response.body!.getReader(); const decoder = new TextDecoder(); let data = '';
     while (!data.includes('event: change')) {
@@ -288,10 +513,11 @@ test('stop returns persisted stopping intent even when native cancellation does 
   let accepted!: () => void; let complete!: () => void;
   const started = new Promise<void>(resolve => { accepted = resolve; });
   const done = new Promise<void>(resolve => { complete = resolve; });
+  let cancellations = 0;
   const runner: RuntimeAdapter = { supports: () => true, async submit(_run, events) {
     events.accepted('fixture-stop-session'); accepted(); await done;
     return { status: 'stopped', evidence: 'Fixture observed execution actually ended.' };
-  }, cancel: () => new Promise<void>(() => {}) };
+  }, cancel() { cancellations++; return new Promise<void>(() => {}); } };
   const f = await fixture({ codex: runner });
   try {
     const project = (await f.post('/api/projects', { name: '停止核对', path: f.projectPath })).json();
@@ -302,6 +528,12 @@ test('stop returns persisted stopping intent even when native cancellation does 
     assert.equal(response.statusCode, 200);
     assert.equal(f.core.snapshot().runs[0].status, 'stopping');
     assert.equal(f.core.getTask(task.id).frozen, true);
+    const draft = f.core.createTask({ requestId: 'draft', projectId: project.id, title: 'draft', goal: 'later', criteria: 'review', ownerId: 'codex-implementer' });
+    const again = await f.post('/api/control/stop-all', {});
+    assert.equal(again.statusCode, 200);
+    assert.deepEqual(again.json(), [response.json()]);
+    assert.equal(cancellations, 1);
+    assert.deepEqual(f.core.getTask(draft.id), draft);
     complete(); await f.scheduler.idle();
     assert.equal(f.core.snapshot().runs[0].status, 'stopped');
   } finally { complete(); await f.cleanup(); }
@@ -318,8 +550,7 @@ test('POST /api/runs/:id/reconcile resolves unverified runs with user confirmati
 
     const reopened = await buildServer({ dataDir: f.dataDir, probe: async () => [] });
     try {
-      const session = await reopened.app.inject({ method: 'GET', url: '/api/session', headers: { host } });
-      const headers = { host, origin, cookie: String(session.headers['set-cookie']).split(';')[0], 'x-csrf-token': session.json().csrfToken, 'content-type': 'application/json' };
+      const headers = await pairHeaders(reopened);
       assert.equal(reopened.core.getRun(run.id).status, 'unverified');
       assert.equal(reopened.core.getTask(task.id).frozen, true);
 
@@ -352,12 +583,12 @@ test('GET /api/rules/export defaults to latest revisions and supports ?history=t
     const v1 = (await f.post('/api/rules', { scope: 'global', kind: 'rule', content: '第一版规则内容', confirmed: true })).json();
     await f.post('/api/rules', { id: v1.id, expectedVersion: v1.version, scope: 'global', kind: 'rule', content: '第二版规则内容', confirmed: true });
 
-    const latestOnly = await f.app.inject({ method: 'GET', url: '/api/rules/export', headers: { host, cookie: f.cookie } });
+    const latestOnly = await f.app.inject({ method: 'GET', url: '/api/rules/export', headers: f.headers });
     assert.equal(latestOnly.statusCode, 200);
     assert.match(latestOnly.body, /第二版规则内容/);
     assert.doesNotMatch(latestOnly.body, /第一版规则内容/);
 
-    const fullHistory = await f.app.inject({ method: 'GET', url: '/api/rules/export?history=true', headers: { host, cookie: f.cookie } });
+    const fullHistory = await f.app.inject({ method: 'GET', url: '/api/rules/export?history=true', headers: f.headers });
     assert.equal(fullHistory.statusCode, 200);
     assert.match(fullHistory.body, /第一版规则内容/);
     assert.match(fullHistory.body, /第二版规则内容/);

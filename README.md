@@ -48,7 +48,11 @@ npm.cmd start
 powershell -ExecutionPolicy Bypass -File .\start.ps1
 ```
 
-服务默认监听 `http://127.0.0.1:3210`，在浏览器中打开启动日志打印的本机地址即可。`doctor` 会报告当前机器的工具安装、版本和未验证能力；缺少工具不妨碍创建和管理项目、角色、规则与任务。不要把密钥粘贴到任务或诊断日志中，沿用各工具的正常登录方式。
+服务默认监听 `http://127.0.0.1:3210`。在浏览器中打开终端显示的本机地址，输入同一终端给出的 8 位一次性配对码。码在 5 分钟后或连续输错 5 次后失效，在启动终端按回车即可换码。刷新同一标签页会恢复会话，服务重启后需要重新配对。桌面客户端会在工作台窗口中自动完成配对。
+
+非交互启动器可用 Node 的 `child_process.fork` 启动 `apps/server/src/main.ts`，传入 `--pairing-ipc`，并设置 `execArgv: ['--import', 'tsx']` 及 IPC 通道。监听父进程专有通道上的 `{ type: 'pairing-code', code }` 后，将码展示给本机用户。需更新时发送 `{ type: 'request-pairing-code' }`。配对码应留在启动器界面中，避免写入日志、URL 或子进程环境。
+
+`doctor` 会报告当前机器的工具安装、版本和未验证能力。创建和管理项目、角色、规则与任务可以独立进行。各工具沿用自己的登录方式。
 
 ## 桌面客户端开发与本地构建
 
@@ -93,6 +97,7 @@ npm run desktop:dist
 - `dev` 自动构建前端并监听文件变化，同时监听服务端代码；前端更新后刷新浏览器。
 - `npm test` 使用临时 SQLite 数据库、临时 Git 仓库与显式协议夹具，不调用付费模型。
 - `npm run test:browser` 自动探测本机 Chrome / Edge / Chromium（或通过 `CHROMIUM_PATH` 指定）执行真实浏览器端到端冒烟验证。
+- 在 Windows 上先运行 `npm run desktop:build`，再运行 `npm run test:desktop-session`，可验证 Electron 在首选端口和备用端口上的自动配对、刷新和重开。
 - `npm run package` 使用零外部依赖的 `scripts/package.mjs`（无需 Python），生成 `artifacts/agent-cowork-platform-v0.2.0.zip` 与 `.zip.sha256` 及 `DELIVERY-MANIFEST.json`（自动排除 `release`、`apps/desktop/dist`、`*.exe`、`*.asar`、`*.blockmap` 等桌面构建产物，同时保留前端产物 `apps/web/dist/index.html`）。Windows 可用以下方式校验压缩包哈希：
   ```powershell
   (Get-FileHash .\artifacts\agent-cowork-platform-v0.2.0.zip -Algorithm SHA256).Hash

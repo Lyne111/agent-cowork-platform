@@ -1,8 +1,8 @@
 import { useMemo, useState, type FormEvent } from 'react';
 import type { Artifact, Question, Run, Task } from '../../../packages/protocol/src/index.js';
-import { requestIdFor, type AppState } from './api.js';
+import { apiFetch, requestIdFor, type AppState } from './api.js';
 import type { Mutate } from './forms.js';
-import { Empty, Field, Icon, providerLabels, sourceLabels, Status, time } from './ui.js';
+import { downloadBlob, Empty, Field, Icon, providerLabels, sourceLabels, Status, time } from './ui.js';
 
 const LARGE_DIFF_BYTES = 100 * 1024;
 const LARGE_DIFF_LINES = 1500;
@@ -93,11 +93,19 @@ function ArtifactCard({ artifact, current }: { artifact: Artifact; current: bool
     }
   }
 
+  const fileUrl = (path: string) => `/api/artifacts/${encodeURIComponent(artifact.id)}/file?path=${encodeURIComponent(path)}`;
+  async function downloadFile(path: string) {
+    setError('');
+    try {
+      const response = await apiFetch(fileUrl(path));
+      downloadBlob(path.split('/').at(-1)!, await response.blob());
+    }
+    catch (cause) { setError(cause instanceof Error ? cause.message : '下载成果失败'); }
+  }
   async function openFile(path: string) {
     setLoading(true); setError('');
     try {
-      const response = await fetch(`/api/artifacts/${encodeURIComponent(artifact.id)}/file?path=${encodeURIComponent(path)}`, { credentials: 'same-origin' });
-      if (!response.ok) { const result = await response.json().catch(() => ({})); throw new Error(result.error || '无法读取成果文件'); }
+      const response = await apiFetch(fileUrl(path));
       const content = new Uint8Array(await response.arrayBuffer());
       if (content.length > 1024 * 1024) throw new Error('此文件超过 1 MB，请下载后查看。');
       if (content.includes(0)) throw new Error('此文件为二进制内容，请下载后查看。');
@@ -124,7 +132,7 @@ function ArtifactCard({ artifact, current }: { artifact: Artifact; current: bool
           {diffMode === 'preview' && <pre className="code-preview">{diffStats.preview}{'\n\n'}…（仅显示前 {DIFF_PREVIEW_LINES} 行，完整内容共 {diffStats.lines.toLocaleString()} 行）</pre>}
           {diffMode === 'full' && <pre className="code-preview">{artifact.diff}</pre>}
         </>)}
-    <details><summary>文件清单</summary><ul className="file-list">{artifact.files.map((file) => <li key={file.path}><button className="text-button file-name" disabled={loading} onClick={() => void openFile(file.path)}>{file.path}</button><small>{file.size.toLocaleString()} B</small><a className="icon-button" aria-label={`下载 ${file.path}`} href={`/api/artifacts/${encodeURIComponent(artifact.id)}/file?path=${encodeURIComponent(file.path)}`} download><Icon name="download" size={15} /></a></li>)}</ul></details>
+    <details><summary>文件清单</summary><ul className="file-list">{artifact.files.map((file) => <li key={file.path}><button className="text-button file-name" disabled={loading} onClick={() => void openFile(file.path)}>{file.path}</button><small>{file.size.toLocaleString()} B</small><button type="button" className="icon-button" aria-label={`下载 ${file.path}`} onClick={() => void downloadFile(file.path)}><Icon name="download" size={15} /></button></li>)}</ul></details>
     {error && <p className="inline-error" role="alert">{error}</p>}{preview && <div><div className="row-between"><strong>{preview.path}</strong><button className="text-button" onClick={() => setPreview(null)}>关闭预览</button></div><pre className="code-preview">{preview.text}</pre></div>}
   </article>;
 }
@@ -139,8 +147,11 @@ export function TaskDetail({ state, task, busy, mutate, openAccept, openRework, 
   const unverifiedRuns = runs.filter((run) => run.status === 'unverified');
   const stoppingRuns = runs.filter((run) => run.status === 'stopping');
   const currentFlowRuns = runs.filter((run) => run.flow === task.flow);
-  const failedReviewRuns = currentFlowRuns.filter((run) => run.role === 'review' && (run.status === 'failed' || run.status === 'stopped') && !reviews.some((review) => review.artifactId === task.artifactId && review.profileId === run.profileId));
+  const failedReviewRuns = currentFlowRuns.filter((run) => run.role === 'review' && ['succeeded', 'failed', 'stopped'].includes(run.status) && !reviews.some((review) => review.artifactId === task.artifactId && review.profileId === run.profileId));
   const changesRequestedReviews = reviews.filter((review) => review.artifactId === task.artifactId && !review.skipped && review.verdict === 'changes_requested');
+  const pausedReviewers = task.reviewerIds.filter(id => !state.profiles.find(profile => profile.id === id)?.enabled
+    && !reviews.some(review => review.artifactId === task.artifactId && review.profileId === id));
+  const freezeMessage = task.freezeReason === 'error' && events.find(event => event.type === 'task.blocked')?.text;
   const blocked = startBlockReason(state, task);
   const hasActive = runs.some((run) => !['succeeded', 'failed', 'stopped'].includes(run.status));
   const canStart = task.status === 'pending' && !hasActive;
@@ -157,10 +168,11 @@ export function TaskDetail({ state, task, busy, mutate, openAccept, openRework, 
       </div>
       {canStart && !blocked && <p className="muted small-text detail-hint">计划已保存，点击「启动任务」后将按当前分工创建隔离工作区并开始执行。</p>}
       {canStart && blocked && <div className="callout warning">{blocked} <button className="text-button" onClick={toProjects}>查看项目与连接</button></div>}
-      {task.frozen && <div className="callout warning">{unverifiedRuns.length > 0 ? '存在待核实执行，后续派单已冻结。请先在下方“需要你处理”区域核对原执行状态；确认结束前，工作区占用将继续保留。' : '后续派单已冻结。确认执行结束前，工作区占用将继续保留。'}</div>}
+      {task.frozen && <div className="callout warning">{freezeMessage || (unverifiedRuns.length > 0 ? '存在待核实执行，后续派单已冻结。请先在下方“需要你处理”区域核对原执行状态；确认结束前，工作区占用将继续保留。' : '后续派单已冻结。确认执行结束前，工作区占用将继续保留。')}</div>}
       {stoppingRuns.length > 0 && !unverifiedRuns.length && <div className="callout warning">正在向原生工具请求停止当前执行；收到工具终态回执或人工核对前，不会发起新的派单。</div>}
-      {!hasActive && task.status === 'blocked' && !task.frozen && failedReviewRuns.length > 0 && <div className="callout warning">复核执行未成功完成（{failedReviewRuns.map((run) => state.profiles.find((profile) => profile.id === run.profileId)?.name || '复核者').join('、')}）。请前往「成果与复核」记录跳过决定以继续验收，或点击「确认返工」开启新一轮执行。 <button type="button" className="text-button" onClick={() => setTab('artifacts')}>前往成果与复核</button></div>}
-      {!hasActive && task.status === 'blocked' && !task.frozen && failedReviewRuns.length === 0 && <div className="callout warning">本轮实现执行未能成功交付成果。请查看「执行与上下文」中的失败原因与证据，确认后可点击「确认返工」调整要求或重新派单。 <button type="button" className="text-button" onClick={() => setTab('context')}>查看执行与上下文</button></div>}
+      {!hasActive && task.status === 'blocked' && !task.frozen && failedReviewRuns.length > 0 && <div className="callout warning">复核执行已结束但缺少意见（{failedReviewRuns.map((run) => state.profiles.find((profile) => profile.id === run.profileId)?.name || '复核者').join('、')}）。请前往「成果与复核」记录跳过决定以继续验收，或点击「确认返工」开启新一轮执行。 <button type="button" className="text-button" onClick={() => setTab('artifacts')}>前往成果与复核</button></div>}
+      {task.artifactId && !task.frozen && pausedReviewers.length > 0 && <div className="callout warning">指定的复核者已停用。可以重新启用角色继续复核，或在“成果与复核”中记录跳过原因。 <button className="text-button" onClick={toProjects}>查看角色</button></div>}
+      {!hasActive && task.status === 'blocked' && !task.frozen && pausedReviewers.length === 0 && failedReviewRuns.length === 0 && <div className="callout warning">本轮实现执行未能成功交付成果。请查看「执行与上下文」中的失败原因与证据，确认后可点击「确认返工」调整要求或重新派单。 <button type="button" className="text-button" onClick={() => setTab('context')}>查看执行与上下文</button></div>}
       {task.status === 'awaiting_acceptance' && changesRequestedReviews.length > 0 && <div className="callout warning">已有复核者给出“建议修改”意见。请先查看「成果与复核」中的具体反馈；若采纳修改意见请点击「确认返工」，若确认可接受仍可直接点击「验收当前成果」。 <button type="button" className="text-button" onClick={() => setTab('artifacts')}>查看复核意见</button></div>}
     </section>
     {attentionCount > 0 && <section className="panel"><div className="section-heading"><h3><Icon name="inbox" />需要你处理</h3><span className="count">{attentionCount}</span></div>

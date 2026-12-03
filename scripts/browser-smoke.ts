@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { chmod, lstat, mkdtemp, mkdir, readdir, rm, writeFile } from 'node:fs/promises';
+import { chmod, lstat, mkdtemp, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { resolve, join } from 'node:path';
 import { createServer } from 'node:net';
 import { chromium } from 'playwright';
 import { buildServer } from '../apps/server/src/index.js';
+import { captureArtifact, createTaskWorkspace } from '../packages/workspace/src/index.js';
 
 /** 探测本机已安装的 Chromium / Chrome / Edge 可执行文件，优先使用 CHROMIUM_PATH。 */
 function findBrowserExecutable(): string | undefined {
@@ -77,6 +78,8 @@ try {
   diagnosticPage = page;
   page.on('pageerror', error => errors.push(error.message));
   await page.goto(`http://127.0.0.1:${port}`, { waitUntil: 'domcontentloaded' });
+  await page.getByLabel('一次性配对码').fill(server.issuePairingCode());
+  await page.getByRole('button', { name: '配对并进入' }).click();
   await page.getByRole('button', { name: '项目与连接', exact: true }).click();
   await page.getByRole('button', { name: '添加项目', exact: true }).click();
   await page.getByLabel('项目名称', { exact: true }).fill('浏览器验证项目');
@@ -96,6 +99,10 @@ try {
   await page.getByRole('button', { name: '确认保存新版本', exact: true }).click();
   await page.getByRole('dialog').waitFor({ state: 'hidden' });
   assert.equal(server.core.snapshot().rules.length, 2);
+  const ruleDownload = page.waitForEvent('download');
+  await page.getByRole('button', { name: '导出', exact: true }).click();
+  const rulesFile = await ruleDownload;
+  assert.match(await readFile((await rulesFile.path())!, 'utf8'), /使用中文，先给结论/);
 
   await page.getByRole('button', { name: '新建角色', exact: true }).click();
   await page.getByLabel('角色名称', { exact: true }).fill('文档检查员');
@@ -123,8 +130,21 @@ try {
   assert.equal(server.core.snapshot().runs.length, 0, 'Discussion must never dispatch a task.');
   await page.getByRole('button', { name: '暂停派单', exact: true }).click();
   await page.getByRole('button', { name: '恢复派单', exact: true }).waitFor();
+  // End one stream after a complete frame, then observe the browser resume the real stream.
+  let interruptedAt: number | undefined;
+  await page.route('**/api/events', async route => {
+    if (interruptedAt !== undefined) { await route.continue(); return; }
+    const task = server.core.snapshot().tasks[0];
+    const event = server.core.comment(task.id, '验证事件流续读');
+    interruptedAt = event.seq;
+    await route.fulfill({ contentType: 'text/event-stream', body: `id: ${event.seq}\nevent: change\ndata: ${JSON.stringify(event)}\n\n` });
+  });
+  const resumed = page.waitForRequest(request => new URL(request.url()).pathname === '/api/events'
+    && interruptedAt !== undefined && request.headers()['last-event-id'] === String(interruptedAt)
+    && !!request.headers().authorization);
   await page.reload({ waitUntil: 'domcontentloaded' });
   await page.getByRole('button', { name: '恢复派单', exact: true }).waitFor();
+  await resumed;
   assert.equal(server.core.snapshot().paused, true);
   await page.getByRole('button', { name: '恢复派单', exact: true }).click();
   await page.getByRole('button', { name: '暂停派单', exact: true }).waitFor();
@@ -137,8 +157,32 @@ try {
   await page.setViewportSize({ width: 390, height: 844 });
   assert(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1), 'Mobile layout must not overflow the viewport.');
   await page.screenshot({ path: join(screenshotDir, 'browser-board-mobile.png'), fullPage: true });
+  await page.setViewportSize({ width: 1440, height: 1000 });
+  const project = server.core.snapshot().projects[0];
+  const baseCommit = project.baseCommit;
+  const task = server.core.createTask({ requestId: 'download', projectId: project.id, title: '核对下载文件',
+    goal: '预览并下载成果', criteria: '文件内容一致', ownerId: 'codex-implementer' });
+  const workspace = await createTaskWorkspace(project.path, baseCommit, join(server.dataDir, 'workspaces'), task.id);
+  const run = server.core.enqueueTask({ requestId: 'download-start', taskId: task.id, expectedVersion: task.version, workspacePath: workspace.path });
+  assert.equal(server.core.claimNext()?.id, run.id);
+  const content = '经过配对的成果下载。';
+  await writeFile(join(workspace.path, 'result.txt'), content);
+  server.core.confirmResult({ runId: run.id, status: 'succeeded', evidence: 'Browser fixture completed.' });
+  const snapshot = await captureArtifact({ workspacePath: workspace.path, baseCommit, artifactRoot: join(server.dataDir, 'artifacts'), artifactId: 'browser-result', runId: run.id });
+  server.core.addArtifact({ runId: run.id, baseCommit, path: snapshot.path, hash: snapshot.artifactHash, files: snapshot.manifest,
+    diff: await readFile(snapshot.diffPath, 'utf8'), summary: '文件预览测试' }, snapshot.snapshotPath);
+  await page.locator('.task-card').filter({ hasText: task.title }).click();
+  await page.getByRole('tab', { name: /成果与复核/ }).click();
+  await page.getByText('文件清单', { exact: true }).click();
+  await page.getByRole('button', { name: 'result.txt', exact: true }).click();
+  await page.getByText(content, { exact: true }).waitFor();
+  const fileDownload = page.waitForEvent('download');
+  await page.getByRole('button', { name: '下载 result.txt', exact: true }).click();
+  const file = await fileDownload;
+  assert.equal(file.suggestedFilename(), 'result.txt');
+  assert.equal(await readFile((await file.path())!, 'utf8'), content);
   assert.deepEqual(errors, [], 'Browser must not report uncaught runtime errors.');
-  console.log('Browser smoke passed: real project, rule versions, profile, two task intentions, discussion, unavailable-provider gate, reload persistence and desktop/mobile layout.');
+  console.log('Browser smoke passed: pairing, reload, SSE reconnection, rule export, artifact preview/download, project and task workflows, desktop/mobile layout.');
 } catch (error) {
   await mkdir(join(root, 'artifacts'), { recursive: true });
   await diagnosticPage?.screenshot({ path: join(root, 'artifacts/browser-failure.png'), fullPage: true });

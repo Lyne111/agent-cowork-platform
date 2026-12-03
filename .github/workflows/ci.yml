@@ -19,6 +19,11 @@ jobs:
       - run: npm ci
       - run: npm run build
       - run: npm test
+      - name: Verify Windows desktop session pairing and restart
+        if: runner.os == 'Windows'
+        run: |
+          npm run desktop:build
+          npm run test:desktop-session
       - run: npm run doctor -- --json
       - run: npm run package
       - name: Verify delivery archive

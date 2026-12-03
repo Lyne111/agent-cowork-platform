@@ -50,8 +50,11 @@ if errorlevel 1 goto failed
 :after_install
 echo.
 if "%REINSTALL%"=="0" if exist "apps\web\dist\index.html" (
-  echo [2/4] 前端构建产物已存在，跳过重复构建（如需强制重构建请使用 install.cmd --reinstall）。
-  goto after_build
+  findstr /l /c:"user-pairing-v1" "apps\web\dist\index.html" >nul
+  if not errorlevel 1 (
+    echo [2/4] 已有支持当前配对方式的前端，跳过重复构建。
+    goto after_build
+  )
 )
 echo [2/4] 正在构建应用（npm.cmd run build）...
 call npm.cmd run build
@@ -65,8 +68,8 @@ if errorlevel 1 goto failed
 
 echo.
 echo [4/4] 正在启动本地服务...
-echo 本地访问地址: http://127.0.0.1:3210
-echo 请在浏览器中打开上述本机地址；使用期间请保持此窗口打开，按 Ctrl+C 停止服务。
+echo 请打开服务即将显示的本机地址，输入此窗口中的一次性配对码。
+echo 使用期间请保持窗口打开。按回车可获取新码，按 Ctrl+C 停止服务。
 call npm.cmd start
 if errorlevel 1 goto failed
 endlocal

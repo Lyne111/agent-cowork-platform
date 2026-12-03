@@ -41,7 +41,7 @@ export async function buildServer(options: ServerOptions) {
   const app = Fastify({ logger: false, bodyLimit: 256 * 1024, trustProxy: false });
   const probe = options.probe ?? (() => probeProviders());
   let connections: ProviderProbe[];
-  try { connections = await probe(); }
+  try { connections = await probe(); await scheduler.restoreReviews(); }
   catch (error) { core.close(); releaseLock(); throw error; }
   const streams = new Set<() => void>();
 
@@ -50,7 +50,7 @@ export async function buildServer(options: ServerOptions) {
     const status = typeof e.statusCode === 'number' && e.statusCode >= 400 && e.statusCode < 600 ? e.statusCode : 500;
     reply.status(status).send({ error: status === 500 ? '服务内部错误，请查看执行记录并重试。' : (e.message || '请求失败。'), code: e.code || 'INTERNAL_ERROR' });
   });
-  installSecurity(app, port);
+  const issuePairingCode = installSecurity(app, port);
 
   app.get('/api/state', async () => ({ ...core.snapshot(), connections, dataDir }));
   app.post('/api/connections/probe', async request => {
@@ -75,7 +75,10 @@ export async function buildServer(options: ServerOptions) {
       enabled: body.enabled === undefined ? undefined : bool(body.enabled, '启用状态'),
       expectedVersion: body.expectedVersion === undefined ? undefined : integer(body.expectedVersion, '档案版本', 1),
     });
-    if (profile.enabled) scheduler.kick();
+    if (profile.enabled) {
+      await scheduler.restoreReviews({ profileId: profile.id });
+      scheduler.kick();
+    }
     return profile;
   });
   app.post('/api/rules', async request => {
@@ -157,7 +160,10 @@ export async function buildServer(options: ServerOptions) {
     const body = object(request.body, ['status', 'evidence']);
     const status = choice(body.status, '核对状态', ['stopped', 'failed'] as const);
     const evidence = text(body.evidence, '核对说明', 2000);
-    return core.reconcileRun({ runId: request.params.id, status, evidence: `[用户人工核对] ${evidence}` });
+    const run = core.reconcileRun({ runId: request.params.id, status, evidence: `[用户人工核对] ${evidence}` });
+    await scheduler.restoreReviews({ taskId: run.taskId });
+    scheduler.kick();
+    return run;
   });
   app.post('/api/control/pause', async request => {
     const body = object(request.body, ['paused']);
@@ -225,5 +231,5 @@ export async function buildServer(options: ServerOptions) {
     finally { try { core.close(); } finally { releaseLock(); } }
   });
   scheduler.kick();
-  return { app, core, scheduler, dataDir };
+  return { app, core, scheduler, dataDir, issuePairingCode };
 }
