@@ -8,7 +8,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { buildServer } from '../../apps/server/src/index.js';
 import { Scheduler, type RuntimeAdapter } from '../../apps/server/src/scheduler.js';
-import { captureArtifact, createTaskWorkspace } from '../../packages/workspace/src/index.js';
+import { Store } from '../../packages/core/src/store.js';
+import { captureArtifact, createTaskWorkspace, verifyArtifact } from '../../packages/workspace/src/index.js';
 
 const host = '127.0.0.1:3210';
 const origin = `http://${host}`;
@@ -106,6 +107,125 @@ async function legacyHandoff(f: Awaited<ReturnType<typeof fixture>>) {
   const artifact = f.core.addArtifact({ runId: run.id, baseCommit, path: snapshot.path, hash: snapshot.artifactHash,
     files: snapshot.manifest, diff: await readFile(snapshot.diffPath, 'utf8'), summary: '说明' }, snapshot.snapshotPath);
   return { task, run, artifact, snapshot };
+}
+
+async function legacyVerdictFreeze(f: Awaited<ReturnType<typeof fixture>>, stopped = false) {
+  const { task, run, artifact, snapshot } = await legacyHandoff(f);
+  const reviewRuns = task.reviewerIds.map(profileId => {
+    const profile = f.core.getProfile(profileId);
+    f.core.saveProfile({ ...profile, enabled: true, expectedVersion: profile.version });
+    return f.core.enqueueReview({ requestId: `review:${run.id}:${profileId}`, taskId: task.id,
+      profileId, artifactId: artifact.id, workspacePath: snapshot.snapshotPath });
+  });
+  const first = f.core.claimNext()!;
+  if (stopped) f.core.requestStop(task.id);
+  f.core.recordEvent({ id: 'legacy-result', runId: first.id, source: 'tool', type: 'run.succeeded',
+    status: 'succeeded', text: 'Native review ended.', evidence: 'Verified process exit.' });
+  // v0.2.0 blockTask wrote these two rows and left the sibling command alone.
+  const store = new Store(join(f.dataDir, 'workbench.sqlite'));
+  try {
+    store.transaction(() => {
+      const current = f.core.getTask(task.id);
+      store.put('tasks', { ...current, version: current.version + 1, frozen: true, freezeReason: 'error', status: 'blocked' });
+      store.event({ id: 'legacy-block', runId: null, taskId: task.id, projectId: task.projectId, nativeId: null,
+        type: 'task.blocked', source: 'system', text: '成果或复核记录保存失败：复核执行没有返回有效意见。', createdAt: new Date().toISOString() });
+    });
+  } finally { store.close(); }
+  return { task: f.core.getTask(task.id), artifact, snapshot, reviewRuns };
+}
+
+test('continue-artifact verifies the legacy freeze and resumes the original sibling exactly once', async () => {
+  const f = await fixture();
+  const sent: string[] = [];
+  const runtime: RuntimeAdapter = { supports: () => true, async submit(run) {
+    sent.push(run.id); return { status: 'succeeded', evidence: 'Normal end.', review: { verdict: 'pass', text: 'Checked.' } };
+  }, async cancel() {} };
+  try {
+    const { task, artifact, reviewRuns } = await legacyVerdictFreeze(f);
+    const url = `/api/tasks/${task.id}/continue-artifact`;
+    const body = { version: task.version, artifactId: artifact.id, requestId: 'continue-current' };
+    await f.app.close();
+    for (let i = 0; i < 2; i++) {
+      const server = await buildServer({ dataDir: f.dataDir, probe: async () => [], runtimes: { antigravity: runtime } });
+      try {
+        const headers = await pairHeaders(server);
+        const state = (await server.app.inject({ url: '/api/state', headers })).json();
+        assert.equal(state.tasks[0].continuable, true);
+        assert.deepEqual(sent, []);
+        if (i === 0) continue;
+        const post = (payload: typeof body) => server.app.inject({ method: 'POST', url, headers, payload });
+        for (const [payload, code] of [[{ ...body, version: task.version - 1 }, 'STALE_VERSION'],
+                                        [{ ...body, artifactId: 'obsolete' }, 'STALE_ARTIFACT']] as const) {
+          const response = await post(payload);
+          assert.equal(response.statusCode, 409);
+          assert.equal(response.json().code, code);
+        }
+        const result = await post(body);
+        assert.equal(result.statusCode, 200);
+        assert.equal(result.json().frozen, false);
+        assert.equal(result.json().artifactId, artifact.id);
+        await server.scheduler.idle();
+        assert.deepEqual(sent, [reviewRuns[1].id]);
+        assert.deepEqual((await post(body)).json(), result.json());
+        assert.equal((await post({ ...body, artifactId: 'changed' })).json().code, 'REQUEST_CONFLICT');
+        assert.deepEqual(server.core.snapshot().runs.filter(r => r.role === 'review').map(r => r.id), reviewRuns.map(r => r.id));
+        assert.equal(server.core.getRun(reviewRuns[0].id).evidence, 'Verified process exit.');
+        const skipped = await server.app.inject({ method: 'POST', url: `/api/tasks/${task.id}/skip-review`, headers,
+          payload: { artifactId: artifact.id, profileId: reviewRuns[0].profileId, version: server.core.getTask(task.id).version, reason: '人工核对' } });
+        assert.equal(skipped.statusCode, 200);
+        assert.equal(server.core.getTask(task.id).status, 'awaiting_acceptance');
+      } finally { await server.app.close(); }
+    }
+  } finally { await f.cleanup(); }
+});
+
+test('continue-artifact rechecks a stop received while verifying the snapshot', async () => {
+  const f = await fixture();
+  try {
+    const { task, artifact } = await legacyVerdictFreeze(f);
+    const input = { requestId: 'late-continue', taskId: task.id, expectedVersion: task.version, artifactId: artifact.id };
+    await assert.rejects(f.core.continueArtifact(input, async registered => {
+      const verified = await verifyArtifact(registered.path, registered.hash);
+      f.core.requestStop(task.id);
+      return verified;
+    }), { code: 'STALE_VERSION' });
+    assert.equal(f.core.getTask(task.id).freezeReason, 'stop');
+    assert.equal(f.core.snapshot().commands.some(command => command.id === input.requestId), false);
+  } finally { await f.cleanup(); }
+});
+
+for (const problem of ['changed bytes', 'different writer', 'new generation', 'new flow', 'stop overwritten by old error', 'different freeze'] as const) {
+  test(`continue-artifact retains the freeze for ${problem}`, async () => {
+    const f = await fixture();
+    try {
+      const { task, artifact, snapshot } = await legacyVerdictFreeze(f, problem === 'stop overwritten by old error');
+      if (problem === 'changed bytes') {
+        await chmod(snapshot.diffPath, 0o600);
+        await writeFile(snapshot.diffPath, 'changed after registration');
+      }
+      if (problem === 'different writer') {
+        const path = join(artifact.path, 'artifact.json');
+        const metadata = JSON.parse(await readFile(path, 'utf8'));
+        await chmod(path, 0o600);
+        await writeFile(path, JSON.stringify({ ...metadata, runId: 'different-run' }));
+      }
+      if (problem === 'different freeze') f.core.blockTask(task.id, 'A separate artifact failure.');
+      if (problem === 'new generation' || problem === 'new flow') {
+        const store = new Store(join(f.dataDir, 'workbench.sqlite'));
+        try { store.put('tasks', { ...task, [problem === 'new flow' ? 'flow' : 'ownerGeneration']: 2 }); }
+        finally { store.close(); }
+      }
+      const before = f.core.getTask(task.id);
+      const response = await f.post(`/api/tasks/${task.id}/continue-artifact`, {
+        requestId: 'continue', version: before.version, artifactId: artifact.id,
+      });
+      assert.equal(response.statusCode, 409);
+      assert.equal(response.json().code, problem === 'changed bytes' ? 'ARTIFACT_HASH_MISMATCH'
+        : problem === 'different writer' ? 'STALE_ARTIFACT' : 'ARTIFACT_NOT_CONTINUABLE');
+      assert.deepEqual(f.core.getTask(task.id), before);
+      assert.equal(f.core.snapshot().reviews.length, 0);
+    } finally { await f.cleanup(); }
+  });
 }
 
 for (const alreadyQueued of [0, 1]) {

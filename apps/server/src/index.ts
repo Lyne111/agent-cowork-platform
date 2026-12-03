@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { Core } from '../../../packages/core/src/index.js';
 import type { Provider } from '../../../packages/protocol/src/index.js';
 import { probeProviders, type ProviderProbe } from '../../../packages/adapters/src/index.js';
-import { inspectProject, readArtifactFile, verifyArtifact } from '../../../packages/workspace/src/index.js';
+import { inspectProject, readArtifactFile, verifyArtifact, WorkspaceError } from '../../../packages/workspace/src/index.js';
 import { installSecurity } from './security.js';
 import { acquireInstanceLock } from './instance-lock.js';
 import { Scheduler, type RuntimeAdapter } from './scheduler.js';
@@ -151,6 +151,19 @@ export async function buildServer(options: ServerOptions) {
   app.post<{ Params: { id: string } }>('/api/tasks/:id/comment', async request => {
     const body = object(request.body, ['text']);
     return core.comment(request.params.id, text(body.text, '讨论内容'), 'user');
+  });
+  app.post<{ Params: { id: string } }>('/api/tasks/:id/continue-artifact', async request => {
+    const body = object(request.body, ['requestId', 'version', 'artifactId']);
+    const task = await core.continueArtifact({ taskId: request.params.id, requestId: requestId(body.requestId),
+      expectedVersion: integer(body.version, '任务版本', 1), artifactId: text(body.artifactId, '成果版本', 120) }, async artifact => {
+      try { return await verifyArtifact(artifact.path, artifact.hash); }
+      catch (error) {
+        if (error instanceof WorkspaceError) throw new HttpError(error.code, error.message, 409);
+        throw new HttpError('ARTIFACT_UNAVAILABLE', '无法读取或验证已登记的成果。', 409);
+      }
+    });
+    scheduler.kick();
+    return task;
   });
   app.post<{ Params: { id: string } }>('/api/tasks/:id/skip-review', async request => {
     const body = object(request.body, ['version', 'profileId', 'artifactId', 'reason']);

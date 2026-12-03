@@ -2,12 +2,16 @@ import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import type { Acceptance, Approval, Artifact, ArtifactFile, Command, ContextSnapshot, Event, Project, Provider, Question, Review, RoleProfile, RuleRevision, Run, RunEventInput, RunRole, RunStatus, Snapshot, Task } from '../../protocol/src/index.js';
 import { Store } from './store.js';
+import { hasLegacyVerdictFreeze } from './legacy-review.js';
 import { assert, DomainError, hash, terminal, text, transitions } from './guards.js';
 export { DomainError } from './guards.js';
 export type * from '../../protocol/src/index.js';
 const now = () => new Date().toISOString();
 const id = () => randomUUID();
 const providers: Provider[] = ['codex','antigravity','deepseek-harness'];
+type ContinueArtifactInput = { requestId: string; taskId: string; expectedVersion: number; artifactId: string };
+type VerifiedArtifact = { runId: string; baseCommit: string; artifactHash: string; snapshotPath: string };
+type StateSnapshot = Omit<Snapshot, 'tasks'> & { tasks: (Task & { continuable?: boolean })[] };
 
 export class Core {
   private readonly store: Store;
@@ -17,8 +21,13 @@ export class Core {
     if (options.recover !== false) this.recover();
   }
   close(): void { this.store.close(); }
-  snapshot(): Snapshot {
-    return { projects:this.store.all('projects'),profiles:this.store.all('profiles'),rules:this.store.all('rules'),tasks:this.store.all('tasks'),runs:this.store.all('runs'),commands:this.store.all('commands'),events:this.store.eventsAfter(0),artifacts:this.store.all('artifacts'),reviews:this.store.all('reviews'),approvals:this.store.all('approvals'),questions:this.store.all('questions'),acceptances:this.store.all('acceptances'),paused:this.store.setting('paused',false) };
+  snapshot(): StateSnapshot {
+    const state: Snapshot = { projects:this.store.all('projects'),profiles:this.store.all('profiles'),rules:this.store.all('rules'),tasks:this.store.all('tasks'),runs:this.store.all('runs'),commands:this.store.all('commands'),events:this.store.eventsAfter(0),artifacts:this.store.all('artifacts'),reviews:this.store.all('reviews'),approvals:this.store.all('approvals'),questions:this.store.all('questions'),acceptances:this.store.all('acceptances'),paused:this.store.setting('paused',false) };
+    return { ...state, tasks: state.tasks.map(task => {
+      if (task.freezeReason !== 'error') return task;
+      const artifact = state.artifacts.find(item => item.id === task.artifactId);
+      return { ...task, continuable: hasLegacyVerdictFreeze(task, artifact, state.runs, state.reviews, state.events) };
+    }) };
   }
   getTask(taskId: string): Task { return this.required<Task>('tasks',taskId); }
   getRun(runId: string): Run { return this.required<Run>('runs',runId); }
@@ -261,6 +270,31 @@ export class Core {
       const review:Review={...input,text:text(input.text,'Review'),id:id(),taskId:task.id,profileId:run.profileId,createdAt:now()};this.store.put('reviews',review);this.log(task,'review.saved','agent',review.text,run.id);this.refreshTask(task.id);return review;
     });
   }
+  async continueArtifact(input: ContinueArtifactInput, verify: (artifact: Artifact) => Promise<VerifiedArtifact>): Promise<Task> {
+    const replay = this.previousResult<Task>('continue_artifact', input);
+    if (replay) return replay;
+    const registered = this.continuationTarget(input);
+    const verified = await verify(registered);
+    return this.command('continue_artifact', input, () => {
+      const current = this.continuationTarget(input);
+      assert(current.path === registered.path && current.hash === verified.artifactHash && current.runId === verified.runId
+        && current.baseCommit === verified.baseCommit, 'STALE_ARTIFACT', '成果快照与当前实现执行或基准不匹配。');
+      const task = this.bump(this.getTask(input.taskId), { frozen: false, freezeReason: null });
+      this.log(task, 'task.artifact_continued', 'user', '用户已核对并继续当前成果。', current.runId);
+      this.enqueueMissingReviews(current, verified.snapshotPath);
+      return this.getTask(task.id);
+    });
+  }
+  private continuationTarget(input: ContinueArtifactInput): Artifact {
+    const task = this.getTask(input.taskId);
+    this.version(task, input.expectedVersion);
+    assert(task.artifactId === input.artifactId, 'STALE_ARTIFACT', '请选择当前流程的成果。');
+    const artifact = this.store.get<Artifact>('artifacts', input.artifactId);
+    assert(artifact && hasLegacyVerdictFreeze(task, artifact, this.taskRuns(task.id),
+      this.store.forTask<Review>('reviews', task.id), this.store.taskEvents(task.id)),
+      'ARTIFACT_NOT_CONTINUABLE', '当前冻结缺少对应的旧版复核错误证据。');
+    return artifact;
+  }
   skipReview(input: {taskId:string;profileId:string;artifactId:string;reason:string;expectedVersion:number},actor='user'):Review {
     return this.store.transaction(()=>{
       this.user(actor);const task=this.getTask(input.taskId);this.version(task,input.expectedVersion);
@@ -342,15 +376,22 @@ export class Core {
   private required<T>(table:Parameters<Store['get']>[0],key:string):T { const entity=this.store.get<T>(table,key);assert(entity,'NOT_FOUND',`${table} record not found.`,404);return entity; }
   private version(task:Task,expected:number):void {assert(task.version===expected,'STALE_VERSION','Task changed; refresh before taking this action.');}
   private user(actor:string):void {assert(actor==='user','FORBIDDEN','This action requires the local user.',403);}
-  private taskRuns(taskId:string):Run[] {return this.store.all<Run>('runs').filter(r=>r.taskId===taskId);}
+  private taskRuns(taskId:string):Run[] {return this.store.forTask('runs', taskId);}
   private bump(task:Task,patch:Partial<Task>):Task {return this.store.put('tasks',{...task,...patch,version:task.version+1,updatedAt:now()});}
   private log(task:Task,type:string,source:Event['source'],content:string,runId:string|null=null,eventId:string=id(),nativeId:string|null=null,payloadHash?:string):Event {
     return this.store.event({id:eventId,taskId:task.id,projectId:task.projectId,runId,source,type,payloadHash,text:content,nativeId,createdAt:now()});
   }
+  private previousResult<T>(kind: string, input: { requestId: string } & Record<string, unknown>): T | undefined {
+    const previous = this.store.get<Command>('commands', text(input.requestId, 'Stable request id', 300));
+    if (!previous) return undefined;
+    assert(previous.kind === kind && previous.payloadHash === hash({ kind, input }), 'REQUEST_CONFLICT', 'Request id was reused with different content.');
+    return previous.result as T;
+  }
   private command<T extends {id:string}>(kind:string,input:{requestId:string}&Record<string,unknown>,action:()=>T):T {
     return this.store.transaction(()=>{
-      const requestId=text(input.requestId,'Stable request id',300);const payloadHash=hash({kind,input});const previous=this.store.get<Command>('commands',requestId);
-      if(previous) {assert(previous.payloadHash===payloadHash&&previous.kind===kind,'REQUEST_CONFLICT','Request id was reused with different content.');return previous.result as T;}
+      const previous = this.previousResult<T>(kind, input);
+      if (previous) return previous;
+      const requestId=text(input.requestId,'Stable request id',300);const payloadHash=hash({kind,input});
       const result=action();const value=result as T&{taskId?:string;status?:string};const runKind=kind==='enqueue_task'||kind==='enqueue_review';
       const command:Command={id:requestId,kind,payloadHash,taskId:kind==='create_task'?result.id:value.taskId??(typeof input.taskId==='string'?input.taskId:null),runId:runKind?result.id:null,status:runKind?'pending':'finished',result,createdAt:now()};this.store.put('commands',command);return result;
     });

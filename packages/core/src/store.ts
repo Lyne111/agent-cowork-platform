@@ -55,6 +55,10 @@ export class Store {
   all<T>(table: Table): T[] {
     return (this.db.prepare(`SELECT data FROM ${table} ORDER BY rowid`).all() as { data: string }[]).map(row => JSON.parse(row.data) as T);
   }
+  forTask<T>(table: 'runs' | 'reviews', taskId: string): T[] {
+    const rows = this.db.prepare(`SELECT data FROM ${table} WHERE task_id=? ORDER BY rowid`).all(taskId) as { data: string }[];
+    return rows.map(row => JSON.parse(row.data) as T);
+  }
   get<T>(table: Table, id: string): T | undefined {
     const row = this.db.prepare(`SELECT data FROM ${table} WHERE id=?`).get(id) as { data: string } | undefined;
     return row ? JSON.parse(row.data) as T : undefined;
@@ -78,6 +82,10 @@ export class Store {
   }
   eventsAfter(seq: number): Event[] {
     return (this.db.prepare('SELECT seq,data FROM events WHERE seq>? ORDER BY seq').all(seq) as { seq: number; data: string }[]).map(row => ({ ...JSON.parse(row.data), seq: row.seq } as Event));
+  }
+  taskEvents(taskId: string): Event[] {
+    const rows = this.db.prepare('SELECT seq,data FROM events WHERE task_id=? ORDER BY seq').all(taskId) as { seq: number; data: string }[];
+    return rows.map(row => ({ ...JSON.parse(row.data), seq: row.seq } as Event));
   }
   hasPendingRequest(runId: string): boolean {
     return !!this.db.prepare(`
