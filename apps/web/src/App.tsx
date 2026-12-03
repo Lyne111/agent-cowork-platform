@@ -105,6 +105,40 @@ function writeActionLabel(path: string): string {
   return '提交变更';
 }
 
+const terminalRunStatuses = new Set(['succeeded', 'failed', 'stopped']);
+
+/** 依据服务端 stop-all 响应中的 affectedRuns 与 groups，区分已停止和仍待结束确认的执行数量。 */
+function formatStopAllSuccess(data: unknown): string {
+  if (typeof data !== 'object' || data === null || Array.isArray(data)) {
+    return '已向停止范围内的任务发出停止请求，结束状态将逐项核对';
+  }
+  const record = data as { affectedRuns?: unknown; groups?: unknown };
+  if (typeof record.affectedRuns !== 'number') {
+    return '已向停止范围内的任务发出停止请求，结束状态将逐项核对';
+  }
+  const affectedRuns = record.affectedRuns;
+  if (affectedRuns === 0) return '当前停止范围内没有尚未结束的执行';
+  if (!Array.isArray(record.groups)) {
+    return `已对范围内的 ${affectedRuns} 条未结束执行发出停止请求，结束状态将逐项核对`;
+  }
+  let pendingRuns = 0;
+  for (const group of record.groups) {
+    if (!Array.isArray(group)) continue;
+    for (const run of group) {
+      if (
+        typeof run === 'object' &&
+        run !== null &&
+        typeof (run as { status?: unknown }).status === 'string' &&
+        !terminalRunStatuses.has((run as { status: string }).status)
+      ) {
+        pendingRuns++;
+      }
+    }
+  }
+  const stoppedRuns = Math.max(0, affectedRuns - pendingRuns);
+  return `已处理范围内的 ${affectedRuns} 条执行：已停止 ${stoppedRuns} 条，还有 ${pendingRuns} 条等待结束确认`;
+}
+
 function capabilityLabel(value: unknown): string {
   const state =
     typeof value === 'object' && value !== null && 'state' in value ? (value as { state: unknown }).state : value;
@@ -973,21 +1007,7 @@ export function App() {
                     const confirmMessage = stopAll
                       ? `向停止范围内的 ${stopAll.retryableTasks} 个任务共 ${stopAll.retryableRuns} 条未结束执行请求停止？其余未纳入停止范围的复核或没有未结束执行的任务不会被影响；已有改动保留，未确认结束的工作区继续占用。`
                       : '由服务端核对当前停止范围内的未结束执行并请求停止？已有改动保留，未确认结束的工作区继续占用。';
-                    if (window.confirm(confirmMessage))
-                      void mutate('/api/control/stop-all', {}, (data) => {
-                        const affectedRuns =
-                          typeof data === 'object' &&
-                          data !== null &&
-                          'affectedRuns' in data &&
-                          typeof (data as { affectedRuns?: unknown }).affectedRuns === 'number'
-                            ? (data as { affectedRuns: number }).affectedRuns
-                            : null;
-                        if (affectedRuns === 0) return '当前停止范围内没有尚未结束的执行';
-                        if (affectedRuns !== null) {
-                          return `已对范围内的 ${affectedRuns} 条未结束执行发出停止请求，结束状态将逐项核对`;
-                        }
-                        return '已向停止范围内的任务发出停止请求，结束状态将逐项核对';
-                      });
+                    if (window.confirm(confirmMessage)) void mutate('/api/control/stop-all', {}, formatStopAllSuccess);
                   }}
                 >
                   {stopAll

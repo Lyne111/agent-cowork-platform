@@ -1152,7 +1152,7 @@ try {
     await dialog.accept();
   });
   await stopAllBtn.click();
-  await page.locator('.toast').filter({ hasText: '已对范围内的 2 条未结束执行发出停止请求' }).waitFor();
+  await page.locator('.toast').filter({ hasText: '已处理范围内的 2 条执行：已停止 2 条，还有 0 条等待结束确认' }).waitFor();
   assert.match(stopAllDialogText, /2 个任务共 2 条未结束执行/);
   await page.getByText('本轮停止范围内的执行已全部处理', { exact: false }).waitFor();
   assert(await page.getByRole('button', { name: '请求停止全部（0 项）', exact: true }).isDisabled());
@@ -1179,6 +1179,44 @@ try {
     await page.getByRole('button', { name: '请求停止全部（0 项）', exact: true }).isDisabled(),
     '停止范围外新增执行时，全局停止按钮必须继续服从服务端 stopAll 计数。',
   );
+  await page.getByRole('button', { name: '恢复派单', exact: true }).click();
+  await page.getByRole('button', { name: '暂停派单', exact: true }).waitFor();
+
+  // Must-fix #3（9eafe98 复审）：混合场景（1 条排队 + 1 条运行中）stop-all 明确报告“已停止 1 条，还有 1 条等待结束确认”
+  const stopTask4 = server.core.createTask({
+    requestId: 'stop-all-t4',
+    projectId: project.id,
+    title: '混合停止运行中任务四',
+    goal: '验证混合 stop-all 区分已停止与待确认数量',
+    criteria: '提示明确给出已停止 1 条与等待确认 1 条',
+    ownerId: 'codex-implementer',
+  });
+  const stopWs4 = await createTaskWorkspace(project.path, baseCommit, join(server.dataDir, 'workspaces'), stopTask4.id);
+  server.core.enqueueTask({
+    requestId: 'stop-all-r4',
+    taskId: stopTask4.id,
+    expectedVersion: stopTask4.version,
+    workspacePath: stopWs4.path,
+  });
+  const stopRun4 = server.core.claimNext(r => r.taskId === stopTask4.id);
+  assert(stopRun4);
+  server.core.recordEvent({
+    id: 'stop4-running',
+    runId: stopRun4.id,
+    source: 'tool',
+    type: 'run.started',
+    status: 'running',
+    text: 'Running execution for mixed stop-all check',
+  });
+  await page.getByRole('button', { name: '暂停派单', exact: true }).click();
+  await page.getByRole('button', { name: '请求停止全部（2 个任务 / 2 条执行）', exact: true }).waitFor();
+  page.once('dialog', async dialog => {
+    await dialog.accept();
+  });
+  await page.getByRole('button', { name: '请求停止全部（2 个任务 / 2 条执行）', exact: true }).click();
+  await page.locator('.toast').filter({ hasText: '已处理范围内的 2 条执行：已停止 1 条，还有 1 条等待结束确认' }).waitFor();
+  await page.getByText('停止范围仍包含 1 个任务共 1 条未结束执行可再次请求停止', { exact: false }).waitFor();
+  server.core.confirmResult({ runId: stopRun4.id, status: 'stopped', evidence: 'tool confirmed stop after mixed check' });
   await page.getByRole('button', { name: '恢复派单', exact: true }).click();
   await page.getByRole('button', { name: '暂停派单', exact: true }).waitFor();
 
