@@ -120,12 +120,11 @@ export function subscribeToChanges(
   after: number,
   onChange: () => void,
   onConnection: (online: boolean) => void,
-  onReconnect?: () => void,
+  onConnected?: () => void,
 ): () => void {
   const controller = new AbortController();
   let retry: ReturnType<typeof setTimeout> | undefined;
   let cursor = after;
-  let hasDisconnected = false;
   async function connect() {
     try {
       const response = await apiFetch('/api/events', {
@@ -135,10 +134,8 @@ export function subscribeToChanges(
       if (!response.body) throw new Error('无法读取事件流。');
       const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
       onConnection(true);
-      if (hasDisconnected) {
-        hasDisconnected = false;
-        onReconnect?.();
-      }
+      // 每次 /api/events 握手成功（包含首次建连与断线重连）都重读一次快照，填补读快照到开流之间的窗口
+      onConnected?.();
       let buffer = '';
       for (;;) {
         const { done, value } = await reader.read();
@@ -184,7 +181,6 @@ export function subscribeToChanges(
       /* Reconnect with the last fully received sequence. */
     }
     if (!controller.signal.aborted) {
-      hasDisconnected = true;
       onConnection(false);
       retry = setTimeout(() => void connect(), 1000);
     }

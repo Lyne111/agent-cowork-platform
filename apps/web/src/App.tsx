@@ -340,6 +340,8 @@ export function App() {
   const nextReadIdRef = useRef(0);
   const minReadIdRef = useRef(0);
   const latestStateRef = useRef<AppState | null>(null);
+  const disconnectRef = useRef<(() => void) | null>(null);
+  const ensureSubscribedRef = useRef<((snapshot: AppState) => void) | null>(null);
   const activeRefreshRef = useRef<Promise<AppState> | null>(null);
   const pendingRefreshRef = useRef<{
     promise: Promise<AppState>;
@@ -373,21 +375,20 @@ export function App() {
       ) {
         return latestStateRef.current ?? latest;
       }
+      const hadState = latestStateRef.current !== null;
       appliedEventSeqRef.current = nextSeq;
       latestStateRef.current = latest;
       setState(latest);
+      if (!hadState) setError('');
       setRefreshError('');
+      setLoading(false);
+      ensureSubscribedRef.current?.(latest);
       return latest;
     } catch (caught) {
       if (readId < minReadIdRef.current && latestStateRef.current) {
         return latestStateRef.current;
       }
-      if (
-        !disposedRef.current &&
-        latestStateRef.current &&
-        !pendingRefreshRef.current &&
-        retryTimerRef.current === undefined
-      ) {
+      if (!disposedRef.current && !pendingRefreshRef.current && retryTimerRef.current === undefined) {
         const delay = retryDelayRef.current;
         retryDelayRef.current = Math.min(delay * 2, 4000);
         retryTimerRef.current = setTimeout(() => {
@@ -396,7 +397,11 @@ export function App() {
           void refresh().catch((err) => {
             if (!disposedRef.current) {
               const message = err instanceof Error ? err.message : '连接本地服务失败';
-              setRefreshError(`刷新最新状态失败（${message}），系统将自动重试。`);
+              if (latestStateRef.current) {
+                setRefreshError(`刷新最新状态失败（${message}），系统将自动重试。`);
+              } else {
+                setError(`连接本地服务失败（${message}），系统将自动重试。`);
+              }
             }
           });
         }, delay);
@@ -441,13 +446,16 @@ export function App() {
 
   useEffect(() => {
     disposedRef.current = false;
-    let disconnect: (() => void) | undefined;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const runRefresh = () => {
       void refresh().catch((caught) => {
         if (!disposedRef.current) {
           const message = caught instanceof Error ? caught.message : '连接本地服务失败';
-          setRefreshError(`刷新最新状态失败（${message}），系统将自动重试。`);
+          if (latestStateRef.current) {
+            setRefreshError(`刷新最新状态失败（${message}），系统将自动重试。`);
+          } else {
+            setError(`连接本地服务失败（${message}），系统将自动重试。`);
+          }
         }
       });
     };
@@ -458,7 +466,7 @@ export function App() {
         runRefresh();
       }, 120);
     };
-    const reconnectRefresh = () => {
+    const handshakeRefresh = () => {
       if (timer !== undefined) {
         clearTimeout(timer);
         timer = undefined;
@@ -467,14 +475,24 @@ export function App() {
       retryDelayRef.current = 500;
       runRefresh();
     };
+    // 仅在首次拿到有效快照后建立唯一一条 /api/events 订阅，并在每次握手后同步一次快照
+    ensureSubscribedRef.current = (snapshot: AppState) => {
+      if (disposedRef.current || disconnectRef.current) return;
+      disconnectRef.current = subscribeToChanges(
+        snapshotEventSeq(snapshot),
+        scheduleRefresh,
+        setOnline,
+        handshakeRefresh,
+      );
+    };
     async function connect() {
       try {
-        const latest = await refresh();
-        if (disposedRef.current) return;
-        setError('');
-        disconnect = subscribeToChanges(snapshotEventSeq(latest), scheduleRefresh, setOnline, reconnectRefresh);
+        await refresh();
       } catch (caught) {
-        if (!disposedRef.current) setError(caught instanceof Error ? caught.message : '连接本地服务失败');
+        if (!disposedRef.current) {
+          const message = caught instanceof Error ? caught.message : '连接本地服务失败';
+          setError(`连接本地服务失败（${message}），系统将自动重试。`);
+        }
       } finally {
         if (!disposedRef.current) setLoading(false);
       }
@@ -491,7 +509,9 @@ export function App() {
     window.addEventListener('hashchange', updatePage);
     return () => {
       disposedRef.current = true;
-      disconnect?.();
+      disconnectRef.current?.();
+      disconnectRef.current = null;
+      ensureSubscribedRef.current = null;
       clearTimeout(timer);
       clearRetryTimer();
       window.removeEventListener('hashchange', updatePage);
@@ -573,7 +593,7 @@ export function App() {
     } catch (caught) {
       const message = caught instanceof Error ? caught.message : '刷新失败';
       if (latestStateRef.current) setRefreshError(`刷新最新状态失败（${message}），系统将自动重试。`);
-      else setError(message);
+      else setError(`连接本地服务失败（${message}），系统将自动重试。`);
     } finally {
       setBusy(false);
     }
@@ -816,7 +836,7 @@ export function App() {
               <Empty
                 title="暂时无法连接本地服务"
                 action={
-                  <button className="button primary" onClick={() => window.location.reload()}>
+                  <button className="button primary" disabled={busy} onClick={() => void manualRefresh()}>
                     重新连接
                   </button>
                 }
