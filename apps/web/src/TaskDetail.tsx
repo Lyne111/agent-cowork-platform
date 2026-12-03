@@ -1,8 +1,20 @@
-import { useMemo, useState, type FormEvent } from 'react';
+import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import type { Artifact, Question, Run, Task } from '../../../packages/protocol/src/index.js';
 import { apiFetch, type AppState } from './api.js';
 import { useIdempotentIntent, type Mutate } from './forms.js';
-import { downloadBlob, Empty, Field, Icon, providerLabels, sourceLabels, Status, time } from './ui.js';
+import type { TaskFocusTarget } from './types.js';
+import {
+  downloadBlob,
+  Empty,
+  Field,
+  Icon,
+  providerLabels,
+  runLabels,
+  sourceLabels,
+  Status,
+  taskLabels,
+  time,
+} from './ui.js';
 
 const LARGE_DIFF_BYTES = 100 * 1024;
 const LARGE_DIFF_LINES = 1500;
@@ -35,7 +47,17 @@ export function startBlockReason(state: AppState, task: Task): string | null {
   return null;
 }
 
-function QuestionBox({ question, busy, mutate }: { question: Question; busy: boolean; mutate: Mutate }) {
+function QuestionBox({
+  question,
+  busy,
+  mutate,
+  focused = false,
+}: {
+  question: Question;
+  busy: boolean;
+  mutate: Mutate;
+  focused?: boolean;
+}) {
   const intent = useIdempotentIntent();
   const [submitting, setSubmitting] = useState(false);
   const [answer, setAnswer] = useState('');
@@ -59,7 +81,11 @@ function QuestionBox({ question, busy, mutate }: { question: Question; busy: boo
     }
   }
   return (
-    <form className="decision-card" onSubmit={submit}>
+    <form
+      className={`decision-card${focused ? ' focused-target' : ''}`}
+      data-focus-id={`question:${question.id}`}
+      onSubmit={submit}
+    >
       <span className="eyebrow">等待你的回答</span>
       <p>{question.prompt}</p>
       <Field label="回答">
@@ -72,7 +98,17 @@ function QuestionBox({ question, busy, mutate }: { question: Question; busy: boo
   );
 }
 
-function ReconcileRunBox({ run, busy, mutate }: { run: Run; busy: boolean; mutate: Mutate }) {
+function ReconcileRunBox({
+  run,
+  busy,
+  mutate,
+  focused = false,
+}: {
+  run: Run;
+  busy: boolean;
+  mutate: Mutate;
+  focused?: boolean;
+}) {
   const intent = useIdempotentIntent();
   const [submitting, setSubmitting] = useState(false);
   const [evidence, setEvidence] = useState('');
@@ -96,7 +132,11 @@ function ReconcileRunBox({ run, busy, mutate }: { run: Run; busy: boolean; mutat
     }
   }
   return (
-    <form className="decision-card" onSubmit={(event) => event.preventDefault()}>
+    <form
+      className={`decision-card${focused ? ' focused-target' : ''}`}
+      data-focus-id={`unverified:${run.id}`}
+      onSubmit={(event) => event.preventDefault()}
+    >
       <span className="eyebrow">
         执行待核实 · {run.role === 'implement' ? '实现执行' : '复核执行'}（{providerLabels[run.provider]}）
       </span>
@@ -302,7 +342,15 @@ function SkipReviewBox({
   );
 }
 
-function ArtifactCard({ artifact, current }: { artifact: Artifact; current: boolean }) {
+function ArtifactCard({
+  artifact,
+  current,
+  focused = false,
+}: {
+  artifact: Artifact;
+  current: boolean;
+  focused?: boolean;
+}) {
   const [showDiff, setShowDiff] = useState(false);
   const [diffMode, setDiffMode] = useState<'collapsed' | 'preview' | 'full'>('collapsed');
   const [preview, setPreview] = useState<{ path: string; text: string } | null>(null);
@@ -354,7 +402,11 @@ function ArtifactCard({ artifact, current }: { artifact: Artifact; current: bool
     }
   }
   return (
-    <article className="artifact-card">
+    <article
+      className={`artifact-card${focused ? ' focused-target' : ''}`}
+      data-focus-id={`acceptance:${artifact.id}`}
+      tabIndex={-1}
+    >
       <div className="row-between">
         <h4>
           <Icon name="document" />
@@ -468,6 +520,7 @@ function ArtifactCard({ artifact, current }: { artifact: Artifact; current: bool
 export function TaskDetail({
   state,
   task,
+  focus,
   busy,
   mutate,
   openAccept,
@@ -476,6 +529,7 @@ export function TaskDetail({
 }: {
   state: AppState;
   task: Task;
+  focus?: TaskFocusTarget;
   busy: boolean;
   mutate: Mutate;
   openAccept: () => void;
@@ -483,6 +537,9 @@ export function TaskDetail({
   toProjects: () => void;
 }) {
   const [tab, setTab] = useState<'activity' | 'artifacts' | 'context'>('activity');
+  const [dismissedFocusKey, setDismissedFocusKey] = useState('');
+  const lastAutoTabKeyRef = useRef('');
+  const handledFocusKeyRef = useRef('');
   const [comment, setComment] = useState('');
   const commentIntent = useIdempotentIntent();
   const startIntent = useIdempotentIntent();
@@ -520,6 +577,82 @@ export function TaskDetail({
   const hasActive = runs.some((run) => !['succeeded', 'failed', 'stopped'].includes(run.status));
   const canStart = task.status === 'pending' && !hasActive;
   const attentionCount = approvals.length + questions.length + unverifiedRuns.length;
+
+  const focusKey = focus ? `${focus.kind}:${focus.id}` : '';
+  const focusState = useMemo<{ valid: boolean; notice?: string; openArtifacts?: boolean }>(() => {
+    if (!focus) return { valid: false };
+    if (focus.kind === 'approval') {
+      const record = state.approvals.find((item) => item.taskId === task.id && item.id === focus.id);
+      if (!record) return { valid: false, notice: '该原生审批请求已不存在，可能已被清理或不属于当前任务。' };
+      if (record.status === 'answered') return { valid: false, notice: '该原生审批请求已处理完成，无需重复操作。' };
+      if (record.status === 'expired')
+        return { valid: false, notice: '该原生审批请求已过期失效，对应执行可能已结束或待核实。' };
+      return { valid: true };
+    }
+    if (focus.kind === 'question') {
+      const record = state.questions.find((item) => item.taskId === task.id && item.id === focus.id);
+      if (!record) return { valid: false, notice: '该提问请求已不存在，可能已被清理或不属于当前任务。' };
+      if (record.status === 'answered') return { valid: false, notice: '该提问已经回答，无需重复提交。' };
+      if (record.status === 'expired')
+        return { valid: false, notice: '该提问已过期失效，对应执行可能已停止、结束或待核实。' };
+      return { valid: true };
+    }
+    if (focus.kind === 'unverified') {
+      const record = runs.find((item) => item.id === focus.id);
+      if (!record) return { valid: false, notice: '对应的待核实执行记录已不存在。' };
+      if (record.status !== 'unverified') {
+        return {
+          valid: false,
+          notice: `该执行记录不再处于待核实状态（当前状态：${runLabels[record.status] || record.status}）。`,
+        };
+      }
+      return { valid: true };
+    }
+    const artifactRecord = artifacts.find((item) => item.id === focus.id);
+    const openArtifacts = Boolean(artifactRecord);
+    if (task.status === 'awaiting_acceptance' && task.artifactId === focus.id && artifactRecord) {
+      return { valid: true, openArtifacts: true };
+    }
+    if (task.status === 'completed') {
+      return { valid: false, openArtifacts, notice: '该成果已完成验收，任务已关闭。' };
+    }
+    if (task.artifactId && task.artifactId !== focus.id) {
+      return { valid: false, openArtifacts, notice: '指向的成果版本已被新版成果替代，请核对当前最新成果。' };
+    }
+    if (!artifactRecord) {
+      return { valid: false, notice: '指向的成果记录不存在或尚未提交。' };
+    }
+    return {
+      valid: false,
+      openArtifacts,
+      notice: `当前任务状态（${taskLabels[task.status]}）暂不处于该成果待验收阶段。`,
+    };
+  }, [focus, state.approvals, state.questions, task.id, task.status, task.artifactId, runs, artifacts]);
+
+  useEffect(() => {
+    if (!focusKey) {
+      lastAutoTabKeyRef.current = '';
+      handledFocusKeyRef.current = '';
+      return;
+    }
+    if (focusState.openArtifacts && lastAutoTabKeyRef.current !== focusKey) {
+      lastAutoTabKeyRef.current = focusKey;
+      setTab('artifacts');
+      return;
+    }
+    if (!focusState.valid || handledFocusKeyRef.current === focusKey) return;
+    const container = document.querySelector<HTMLElement>(`[data-focus-id="${CSS.escape(focusKey)}"]`);
+    if (!container) return;
+    handledFocusKeyRef.current = focusKey;
+    container.scrollIntoView({ block: 'center', behavior: 'smooth' });
+    const target =
+      focus?.kind === 'question' || focus?.kind === 'unverified'
+        ? container.querySelector<HTMLElement>('textarea')
+        : focus?.kind === 'approval'
+          ? container.querySelector<HTMLElement>('button')
+          : container;
+    target?.focus({ preventScroll: true });
+  }, [focusKey, focus?.kind, focusState.valid, focusState.openArtifacts, tab]);
   async function addComment(event: FormEvent) {
     event.preventDefault();
     if (!commentIntent.begin()) return;
@@ -693,6 +826,16 @@ export function TaskDetail({
               </button>
             </div>
           )}
+          {focusState.notice && dismissedFocusKey !== focusKey && (
+            <div className="callout warning" role="status">
+              <div className="row-between">
+                <span>{focusState.notice}</span>
+                <button type="button" className="text-button" onClick={() => setDismissedFocusKey(focusKey)}>
+                  关闭提示
+                </button>
+              </div>
+            </div>
+          )}
         </section>
         {attentionCount > 0 && (
           <section className="panel">
@@ -704,10 +847,20 @@ export function TaskDetail({
               <span className="count">{attentionCount}</span>
             </div>
             {unverifiedRuns.map((run) => (
-              <ReconcileRunBox key={run.id} run={run} busy={busy} mutate={mutate} />
+              <ReconcileRunBox
+                key={run.id}
+                run={run}
+                busy={busy}
+                mutate={mutate}
+                focused={focus?.kind === 'unverified' && focus.id === run.id}
+              />
             ))}
             {approvals.map((approval) => (
-              <div className="decision-card" key={approval.id}>
+              <div
+                className={`decision-card${focus?.kind === 'approval' && focus.id === approval.id ? ' focused-target' : ''}`}
+                data-focus-id={`approval:${approval.id}`}
+                key={approval.id}
+              >
                 <span className="eyebrow">原生审批 · {approval.kind}</span>
                 <p className="preserve-text">{approval.prompt}</p>
                 <div className="button-row">
@@ -732,7 +885,13 @@ export function TaskDetail({
               </div>
             ))}
             {questions.map((question) => (
-              <QuestionBox key={question.id} question={question} busy={busy} mutate={mutate} />
+              <QuestionBox
+                key={question.id}
+                question={question}
+                busy={busy}
+                mutate={mutate}
+                focused={focus?.kind === 'question' && focus.id === question.id}
+              />
             ))}
           </section>
         )}
@@ -809,7 +968,12 @@ export function TaskDetail({
                 <Empty title="成果尚未提交">成果将保存为固定版本，连同文件清单、哈希与执行证据一起交给复核者。</Empty>
               ) : (
                 artifacts.map((artifact) => (
-                  <ArtifactCard key={artifact.id} artifact={artifact} current={artifact.id === task.artifactId} />
+                  <ArtifactCard
+                    key={artifact.id}
+                    artifact={artifact}
+                    current={artifact.id === task.artifactId}
+                    focused={focus?.kind === 'acceptance' && focus.id === artifact.id}
+                  />
                 ))
               )}
               {reviews.length > 0 && (

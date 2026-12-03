@@ -22,7 +22,24 @@ import {
 function currentPage(): Page {
   const hash = window.location.hash.slice(1);
   if (hash === 'projects') return { view: 'projects' };
-  if (hash.startsWith('tasks/')) return { view: 'task', taskId: decodeURIComponent(hash.slice(6)) };
+  if (hash.startsWith('tasks/')) {
+    const [rawId, queryString = ''] = hash.slice(6).split('?');
+    try {
+      const taskId = decodeURIComponent(rawId);
+      if (!taskId) return { view: 'task', taskId: '' };
+      const params = new URLSearchParams(queryString);
+      const type = params.get('type');
+      const id = params.get('id');
+      const focus: Page['focus'] =
+        id && (type === 'approval' || type === 'question' || type === 'unverified' || type === 'acceptance')
+          ? { kind: type, id }
+          : undefined;
+      return { view: 'task', taskId, focus };
+    } catch {
+      // 非法百分号编码不崩溃，转由“未找到该任务”视图兜底
+      return { view: 'task', taskId: '' };
+    }
+  }
   return { view: 'board' };
 }
 
@@ -414,7 +431,10 @@ export function App() {
       }
     }
     void connect();
-    const updatePage = () => setPage(currentPage());
+    const updatePage = () => {
+      setPage(currentPage());
+      setModal((current) => (current && (current.type === 'accept' || current.type === 'rework') ? null : current));
+    };
     window.addEventListener('hashchange', updatePage);
     return () => {
       disposedRef.current = true;
@@ -474,12 +494,15 @@ export function App() {
     }
   };
   function go(next: Page) {
-    window.location.hash =
-      next.view === 'task'
-        ? `tasks/${encodeURIComponent(next.taskId!)}`
-        : next.view === 'projects'
-          ? 'projects'
-          : 'board';
+    if (next.view === 'task') {
+      const base = `tasks/${encodeURIComponent(next.taskId!)}`;
+      const query = next.focus
+        ? `?${new URLSearchParams({ type: next.focus.kind, id: next.focus.id }).toString()}`
+        : '';
+      window.location.hash = `${base}${query}`;
+      return;
+    }
+    window.location.hash = next.view === 'projects' ? 'projects' : 'board';
   }
   function open(next: ModalState) {
     setError('');
@@ -741,6 +764,7 @@ export function App() {
                 key={task.id}
                 state={state}
                 task={task}
+                focus={page.focus}
                 busy={busy}
                 mutate={mutate}
                 openAccept={() => open({ type: 'accept', task })}

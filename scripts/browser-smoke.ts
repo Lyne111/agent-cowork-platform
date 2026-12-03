@@ -500,6 +500,73 @@ try {
   await page.getByRole('button', { name: '刷新记录', exact: true }).click();
   await page.getByRole('button', { name: '暂停派单', exact: true }).waitFor();
 
+  // Inbox deep-linking: route with type + id, focus target request/artifact, and show stale notice when invalid.
+  const inboxStateHandler = async (route: Parameters<Parameters<typeof page.route>[1]>[0]) => {
+    const response = await route.fetch();
+    const body = await response.json();
+    body.questions.push(
+      {
+        id: 'q-first',
+        runId: run.id,
+        taskId: task.id,
+        projectId: project.id,
+        nativeId: 'native-q1',
+        prompt: '第一个待回答问题',
+        status: 'pending',
+        answer: null,
+        createdAt: task.createdAt,
+      },
+      {
+        id: 'q-second',
+        runId: run.id,
+        taskId: task.id,
+        projectId: project.id,
+        nativeId: 'native-q2',
+        prompt: '第二个待回答问题',
+        status: 'pending',
+        answer: null,
+        createdAt: task.createdAt,
+      },
+    );
+    await route.fulfill({ response, json: body });
+  };
+  await page.route('**/api/state', inboxStateHandler);
+  await page.getByRole('button', { name: '刷新记录', exact: true }).click();
+  await page.getByRole('button', { name: /^任务看板/ }).click();
+  await page.locator('.inbox-item').filter({ hasText: '第二个待回答问题' }).click();
+  await page.waitForFunction(() => window.location.hash.includes('type=question&id=q-second'));
+  await page.waitForFunction(
+    () => document.activeElement === document.querySelector('[data-focus-id="question:q-second"] textarea'),
+  );
+  await page.evaluate(id => {
+    window.location.hash = `tasks/${encodeURIComponent(id)}?type=question&id=missing-q`;
+  }, task.id);
+  await page.getByRole('status').filter({ hasText: '该提问请求已不存在' }).waitFor();
+
+  await page.getByRole('button', { name: /^任务看板/ }).click();
+  await page.locator('.inbox-item').filter({ hasText: '成果待验收' }).click();
+  const downloadArtifactId = server.core.getTask(task.id).artifactId!;
+  await page.waitForFunction(
+    expectedId => window.location.hash.includes(`type=acceptance&id=${encodeURIComponent(expectedId)}`),
+    downloadArtifactId,
+  );
+  await page.waitForFunction(
+    expectedId => document.activeElement === document.querySelector(`[data-focus-id="acceptance:${expectedId}"]`),
+    downloadArtifactId,
+  );
+  assert.equal(
+    await page.getByRole('tab', { name: /成果与复核/ }).getAttribute('aria-selected'),
+    'true',
+  );
+  await page.evaluate(() => {
+    window.location.hash = 'tasks/%E0%A4%A';
+  });
+  await page.getByRole('heading', { name: '未找到该任务' }).waitFor();
+  await page.getByRole('button', { name: '返回任务看板' }).first().click();
+  await page.unroute('**/api/state', inboxStateHandler);
+  await page.getByRole('button', { name: '刷新记录', exact: true }).click();
+  await page.getByRole('status').filter({ hasText: '已获取最新记录' }).waitFor();
+
   assert.deepEqual(errors, [], 'Browser must not report uncaught runtime errors.');
   console.log('Browser smoke passed: pairing, reload, SSE reconnection, rule export, artifact preview/download, project and task workflows, desktop/mobile layout.');
 } catch (error) {

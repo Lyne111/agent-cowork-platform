@@ -1,11 +1,14 @@
-import type { RoleProfile, RuleRevision, Task } from '../../../packages/protocol/src/index.js';
+import type { RoleProfile, RuleRevision } from '../../../packages/protocol/src/index.js';
+import type { WebTask } from './api.js';
 
-export type Page = { view: 'board' | 'projects' | 'task'; taskId?: string };
+export type TaskFocusKind = 'approval' | 'question' | 'unverified' | 'acceptance';
+export type TaskFocusTarget = { kind: TaskFocusKind; id: string };
+export type Page = { view: 'board' | 'projects' | 'task'; taskId?: string; focus?: TaskFocusTarget };
 export type ModalState =
   | { type: 'project' }
   | { type: 'task' }
   | { type: 'profile'; profile?: RoleProfile }
   | { type: 'rule'; rule?: RuleRevision }
-  | { type: 'accept'; task: Task }
-  | { type: 'rework'; task: Task }
+  | { type: 'accept'; task: WebTask }
+  | { type: 'rework'; task: WebTask }
   | null;
