@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type { RuleRevision } from '../../../packages/protocol/src/index.js';
 import { apiFetch, request, subscribeToChanges, type AppState, type Connection } from './api.js';
 import { ProjectForm, ProfileForm, RuleForm, TaskForm, ReworkForm, type Mutate } from './forms.js';
@@ -24,6 +24,17 @@ function currentPage(): Page {
   if (hash === 'projects') return { view: 'projects' };
   if (hash.startsWith('tasks/')) return { view: 'task', taskId: decodeURIComponent(hash.slice(6)) };
   return { view: 'board' };
+}
+
+function snapshotEventSeq(snapshot: AppState): number {
+  if (
+    typeof snapshot.lastEventSeq === 'number' &&
+    Number.isSafeInteger(snapshot.lastEventSeq) &&
+    snapshot.lastEventSeq >= 0
+  ) {
+    return snapshot.lastEventSeq;
+  }
+  return snapshot.events.reduce((max, event) => (event.seq > max ? event.seq : max), 0);
 }
 
 function capabilityLabel(value: unknown): string {
@@ -298,48 +309,120 @@ export function App() {
   const [page, setPage] = useState<Page>(currentPage);
   const [modal, setModal] = useState<ModalState>(null);
   const [error, setError] = useState('');
+  const [refreshError, setRefreshError] = useState('');
   const [notice, setNotice] = useState('');
   const [busy, setBusy] = useState(false);
   const [online, setOnline] = useState(false);
   const [loading, setLoading] = useState(true);
-  const refresh = useCallback(async () => {
-    const latest = await request<AppState>('/api/state');
-    setState(latest);
-    return latest;
+  const fetchSeqRef = useRef(0);
+  const appliedFetchSeqRef = useRef(0);
+  const minApplySeqRef = useRef(0);
+  const latestStateRef = useRef<AppState | null>(null);
+  const disposedRef = useRef(false);
+  const retryTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const retryDelayRef = useRef(500);
+
+  const clearRetryTimer = useCallback(() => {
+    if (retryTimerRef.current !== undefined) {
+      clearTimeout(retryTimerRef.current);
+      retryTimerRef.current = undefined;
+    }
   }, []);
+
+  const refresh = useCallback(async () => {
+    const seq = ++fetchSeqRef.current;
+    try {
+      const latest = await request<AppState>('/api/state');
+      if (disposedRef.current) return latest;
+      // 丢弃比已应用快照或最近一次写入更早发出的响应，防止页面状态倒退
+      if (seq < appliedFetchSeqRef.current || seq < minApplySeqRef.current) {
+        return latestStateRef.current ?? latest;
+      }
+      appliedFetchSeqRef.current = seq;
+      latestStateRef.current = latest;
+      clearRetryTimer();
+      retryDelayRef.current = 500;
+      setState(latest);
+      setRefreshError('');
+      return latest;
+    } catch (caught) {
+      if (seq < appliedFetchSeqRef.current && latestStateRef.current) {
+        return latestStateRef.current;
+      }
+      if (
+        !disposedRef.current &&
+        latestStateRef.current &&
+        seq === fetchSeqRef.current &&
+        retryTimerRef.current === undefined
+      ) {
+        const delay = retryDelayRef.current;
+        retryDelayRef.current = Math.min(delay * 2, 4000);
+        retryTimerRef.current = setTimeout(() => {
+          retryTimerRef.current = undefined;
+          if (disposedRef.current) return;
+          void refresh().catch((err) => {
+            if (!disposedRef.current) {
+              const message = err instanceof Error ? err.message : '连接本地服务失败';
+              setRefreshError(`刷新最新状态失败（${message}），系统将自动重试。`);
+            }
+          });
+        }, delay);
+      }
+      throw caught;
+    }
+  }, [clearRetryTimer]);
+
   useEffect(() => {
-    let disposed = false;
+    disposedRef.current = false;
     let disconnect: (() => void) | undefined;
     let timer: ReturnType<typeof setTimeout> | undefined;
+    const runRefresh = () => {
+      void refresh().catch((caught) => {
+        if (!disposedRef.current) {
+          const message = caught instanceof Error ? caught.message : '连接本地服务失败';
+          setRefreshError(`刷新最新状态失败（${message}），系统将自动重试。`);
+        }
+      });
+    };
+    const scheduleRefresh = () => {
+      if (timer !== undefined) return;
+      timer = setTimeout(() => {
+        timer = undefined;
+        runRefresh();
+      }, 120);
+    };
+    const reconnectRefresh = () => {
+      if (timer !== undefined) {
+        clearTimeout(timer);
+        timer = undefined;
+      }
+      clearRetryTimer();
+      retryDelayRef.current = 500;
+      runRefresh();
+    };
     async function connect() {
       try {
         const latest = await refresh();
-        if (disposed) return;
+        if (disposedRef.current) return;
         setError('');
-        const scheduleRefresh = () => {
-          if (timer !== undefined) return;
-          timer = setTimeout(() => {
-            timer = undefined;
-            void refresh().catch((caught) => setError(caught.message));
-          }, 120);
-        };
-        disconnect = subscribeToChanges(latest.events.at(-1)?.seq ?? 0, scheduleRefresh, setOnline);
+        disconnect = subscribeToChanges(snapshotEventSeq(latest), scheduleRefresh, setOnline, reconnectRefresh);
       } catch (caught) {
-        if (!disposed) setError(caught instanceof Error ? caught.message : '连接本地服务失败');
+        if (!disposedRef.current) setError(caught instanceof Error ? caught.message : '连接本地服务失败');
       } finally {
-        if (!disposed) setLoading(false);
+        if (!disposedRef.current) setLoading(false);
       }
     }
     void connect();
     const updatePage = () => setPage(currentPage());
     window.addEventListener('hashchange', updatePage);
     return () => {
-      disposed = true;
+      disposedRef.current = true;
       disconnect?.();
       clearTimeout(timer);
+      clearRetryTimer();
       window.removeEventListener('hashchange', updatePage);
     };
-  }, [refresh]);
+  }, [refresh, clearRetryTimer]);
   useEffect(() => {
     if (!notice) return;
     const timer = setTimeout(() => setNotice(''), 4500);
@@ -374,12 +457,17 @@ export function App() {
   }
   async function manualRefresh() {
     setBusy(true);
+    clearRetryTimer();
+    retryDelayRef.current = 500;
     try {
       await refresh();
       setError('');
+      setRefreshError('');
       setNotice('已获取最新记录');
     } catch (caught) {
-      setError(caught instanceof Error ? caught.message : '刷新失败');
+      const message = caught instanceof Error ? caught.message : '刷新失败';
+      if (latestStateRef.current) setRefreshError(`刷新最新状态失败（${message}），系统将自动重试。`);
+      else setError(message);
     } finally {
       setBusy(false);
     }
@@ -537,6 +625,14 @@ export function App() {
               <div>{error}</div>
               <button className="icon-button" aria-label="关闭错误提示" onClick={() => setError('')}>
                 <Icon name="close" size={16} />
+              </button>
+            </div>
+          )}
+          {refreshError && !modal && (
+            <div className="alert warning" role="status">
+              <span>{refreshError}</span>
+              <button className="text-button" disabled={busy} onClick={() => void manualRefresh()}>
+                重试刷新
               </button>
             </div>
           )}

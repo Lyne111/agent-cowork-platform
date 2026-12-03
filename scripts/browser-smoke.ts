@@ -137,12 +137,21 @@ try {
   assert.equal(server.core.snapshot().runs.length, 0, 'Discussion must never dispatch a task.');
   await page.getByRole('button', { name: '暂停派单', exact: true }).click();
   await page.getByRole('button', { name: '恢复派单', exact: true }).waitFor();
-  // End one stream after a complete frame, then observe the browser resume the real stream.
+  // End one stream after a complete frame, then fail /api/state twice before recovering via retry/reconnect.
+  const activeTaskId = decodeURIComponent(new URL(page.url()).hash.replace(/^#tasks\//, '').split('?')[0]);
   let interruptedAt: number | undefined;
+  let stateRequestsAfterInterrupt = 0;
+  await page.route('**/api/state', async route => {
+    if (interruptedAt !== undefined && stateRequestsAfterInterrupt < 2) {
+      stateRequestsAfterInterrupt++;
+      await route.fulfill({ status: 503, contentType: 'application/json', body: JSON.stringify({ error: '服务暂时不可用', code: 'UNAVAILABLE' }) });
+      return;
+    }
+    await route.continue();
+  });
   await page.route('**/api/events', async route => {
     if (interruptedAt !== undefined) { await route.continue(); return; }
-    const task = server.core.snapshot().tasks[0];
-    const event = server.core.comment(task.id, '验证事件流续读');
+    const event = server.core.comment(activeTaskId, '验证事件流续读');
     interruptedAt = event.seq;
     await route.fulfill({ contentType: 'text/event-stream', body: `id: ${event.seq}\nevent: change\ndata: ${JSON.stringify(event)}\n\n` });
   });
@@ -152,9 +161,64 @@ try {
   await page.reload({ waitUntil: 'domcontentloaded' });
   await page.getByRole('button', { name: '恢复派单', exact: true }).waitFor();
   await resumed;
+  await page.getByText('验证事件流续读', { exact: true }).waitFor();
+  assert(stateRequestsAfterInterrupt >= 2, 'State sync must retry after 503 until the latest comment becomes visible.');
+  await page.unroute('**/api/state');
+  await page.unroute('**/api/events');
   assert.equal(server.core.snapshot().paused, true);
   await page.getByRole('button', { name: '恢复派单', exact: true }).click();
   await page.getByRole('button', { name: '暂停派单', exact: true }).waitFor();
+
+  // Global change notification without event id must refetch /api/state without advancing Last-Event-ID.
+  let sentGlobalChange = false;
+  await page.route('**/api/events', async route => {
+    if (sentGlobalChange) { await route.continue(); return; }
+    sentGlobalChange = true;
+    server.core.setPaused(true);
+    await route.fulfill({ contentType: 'text/event-stream', body: 'event: change\ndata: {"global":true}\n\n' });
+  });
+  const resumedAfterGlobal = page.waitForRequest(request => new URL(request.url()).pathname === '/api/events'
+    && sentGlobalChange && request.headers()['last-event-id'] === String(interruptedAt)
+    && !!request.headers().authorization);
+  await page.reload({ waitUntil: 'domcontentloaded' });
+  await page.getByRole('button', { name: '恢复派单', exact: true }).waitFor();
+  await resumedAfterGlobal;
+  await page.unroute('**/api/events');
+  await page.getByRole('button', { name: '恢复派单', exact: true }).click();
+  await page.getByRole('button', { name: '暂停派单', exact: true }).waitFor();
+
+  // Out-of-order /api/state responses must not revert newer state.
+  let releaseStaleState!: () => void;
+  const staleStatePending = new Promise<void>(resolve => { releaseStaleState = resolve; });
+  let staleCaptured!: () => void;
+  const staleRequestSeen = new Promise<void>(resolve => { staleCaptured = resolve; });
+  let stateSequenceCount = 0;
+  await page.route('**/api/state', async route => {
+    stateSequenceCount++;
+    const response = await route.fetch();
+    const body = await response.json();
+    const targetTask = body.tasks.find((item: { id: string }) => item.id === activeTaskId);
+    if (stateSequenceCount === 1) {
+      staleCaptured();
+      await staleStatePending;
+      if (targetTask) targetTask.title = '延迟旧快照标题';
+      await route.fulfill({ response, json: body });
+      return;
+    }
+    if (targetTask) targetTask.title = '最新快照标题';
+    await route.fulfill({ response, json: body });
+  });
+  server.core.comment(activeTaskId, '触发后台刷新');
+  await staleRequestSeen;
+  await page.getByRole('button', { name: '刷新记录', exact: true }).click();
+  await page.getByRole('heading', { name: '最新快照标题' }).waitFor();
+  releaseStaleState();
+  await page.waitForTimeout(150);
+  await page.getByRole('heading', { name: '最新快照标题' }).waitFor();
+  assert.equal(await page.getByText('延迟旧快照标题').count(), 0, 'Older delayed snapshot must be ignored.');
+  await page.unroute('**/api/state');
+  await page.getByRole('button', { name: '刷新记录', exact: true }).click();
+  await page.getByRole('heading', { name: '补充使用文档' }).waitFor();
 
   const screenshotDir = join(root, 'artifacts');
   await mkdir(screenshotDir, { recursive: true });
