@@ -25,8 +25,16 @@ async function checked(response: Response): Promise<Response> {
 }
 
 export async function pairSession(code: string): Promise<void> {
-  const response = await checked(await fetch('/api/session/pair', { method: 'POST', mode: 'same-origin', credentials: 'omit',
-    redirect: 'error', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ code }) }));
+  const response = await checked(
+    await fetch('/api/session/pair', {
+      method: 'POST',
+      mode: 'same-origin',
+      credentials: 'omit',
+      redirect: 'error',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ code }),
+    }),
+  );
   const session = await response.json();
   sessionStorage.setItem(sessionKey, session.token);
   csrfToken = session.csrfToken;
@@ -35,8 +43,12 @@ export async function pairSession(code: string): Promise<void> {
 export async function initializeSession(): Promise<boolean> {
   const token = sessionStorage.getItem(sessionKey);
   if (token) {
-    const response = await fetch('/api/session', { mode: 'same-origin', credentials: 'omit', redirect: 'error',
-      headers: { Authorization: `Bearer ${token}` } });
+    const response = await fetch('/api/session', {
+      mode: 'same-origin',
+      credentials: 'omit',
+      redirect: 'error',
+      headers: { Authorization: `Bearer ${token}` },
+    });
     if (response.status !== 401) {
       await checked(response);
       csrfToken = (await response.json()).csrfToken;
@@ -55,7 +67,13 @@ export async function apiFetch(path: string, options: RequestInit = {}): Promise
   const headers = new Headers(options.headers);
   if (token) headers.set('Authorization', `Bearer ${token}`);
   if (options.method === 'POST') headers.set('X-CSRF-Token', csrfToken);
-  const response = await fetch(path, { ...options, mode: 'same-origin', credentials: 'omit', redirect: 'error', headers });
+  const response = await fetch(path, {
+    ...options,
+    mode: 'same-origin',
+    credentials: 'omit',
+    redirect: 'error',
+    headers,
+  });
   if (response.status === 401 && sessionStorage.getItem(sessionKey) === token) {
     sessionStorage.removeItem(sessionKey);
     csrfToken = '';
@@ -74,13 +92,20 @@ export async function request<T>(path: string, body?: unknown): Promise<T> {
 }
 
 /** The service emits one change per SSE frame. A partial frame is replayed after reconnection. */
-export function subscribeToChanges(after: number, onChange: () => void, onConnection: (online: boolean) => void): () => void {
+export function subscribeToChanges(
+  after: number,
+  onChange: () => void,
+  onConnection: (online: boolean) => void,
+): () => void {
   const controller = new AbortController();
   let retry: ReturnType<typeof setTimeout> | undefined;
   let cursor = after;
   async function connect() {
     try {
-      const response = await apiFetch('/api/events', { headers: { 'Last-Event-ID': String(cursor) }, signal: controller.signal });
+      const response = await apiFetch('/api/events', {
+        headers: { 'Last-Event-ID': String(cursor) },
+        signal: controller.signal,
+      });
       if (!response.body) throw new Error('无法读取事件流。');
       const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
       onConnection(true);
@@ -100,14 +125,19 @@ export function subscribeToChanges(after: number, onChange: () => void, onConnec
           }
         }
       }
-    } catch { /* Reconnect with the last fully received sequence. */ }
+    } catch {
+      /* Reconnect with the last fully received sequence. */
+    }
     if (!controller.signal.aborted) {
       onConnection(false);
       retry = setTimeout(() => void connect(), 1000);
     }
   }
   void connect();
-  return () => { controller.abort(); clearTimeout(retry); };
+  return () => {
+    controller.abort();
+    clearTimeout(retry);
+  };
 }
 
 export function newRequestId(): string {

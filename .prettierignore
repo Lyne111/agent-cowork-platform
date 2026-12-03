@@ -1,0 +1,3 @@
+# Prettier is applied to the web front end only for now.
+dist/
+node_modules/

@@ -1,0 +1,111 @@
+/* Design tokens. Components use these variables instead of literal colours, so a theme only has to redefine them here. */
+:root {
+  /* Text. Every text colour reaches at least 4.5:1 on --bg, --surface, --surface-sunken and --surface-strong. */
+  --text: #263838;
+  --text-secondary: #455c4a;
+  --text-muted: #56695a;
+  --text-subtle: #5d6f60;
+  --on-accent: #ffffff;
+
+  /* Surfaces */
+  --bg: #f6f7f4;
+  --surface: #ffffff;
+  --surface-alt: #fafcf7;
+  --surface-sunken: #f3f6ef;
+  --surface-strong: #ebf0e7;
+  --topbar-bg: rgba(251, 252, 249, 0.85);
+  --overlay: #20332c66;
+
+  /* Lines */
+  --line: #e4e9e4;
+  --line-strong: #c9d5c6;
+  --focus-ring: #2f7a6b;
+
+  /* Accent (brand teal) */
+  --accent: #296d60;
+  --accent-strong: #215b51;
+  --accent-soft: #edf5ee;
+  --accent-line: #709b60;
+  --accent-mark: #80a688;
+
+  /* Status hues */
+  --success: #46723d;
+  --warning: #85591a;
+  --warning-soft: #faf3e5;
+  --warning-line: #eadebd;
+  --warning-mark: #c4a46f;
+  --danger: #a2403c;
+  --danger-soft: #fff3ef;
+  --danger-line: #eed8cc;
+  --info: #4a6596;
+  --info-soft: #edf1f9;
+  --info-line: #d5deef;
+  --info-mark: #a5bdc3;
+  --purple: #6a5a96;
+  --purple-soft: #f1eff9;
+  --purple-mark: #9d91b5;
+
+  /* Type scale. 12px is only for badges, counts and timestamps; running text is 13px or larger. */
+  --fs-xs: 12px;
+  --fs-sm: 13px;
+  --fs-base: 14px;
+  --fs-lg: 16px;
+  --fs-xl: 18px;
+  --fs-2xl: 22px;
+  --fs-3xl: 26px;
+  --fs-4xl: 30px;
+
+  /* Shadows */
+  --shadow-faint: #1b493010;
+  --shadow-soft: #28451a22;
+  --shadow-strong: #1b301a30;
+}
+
+/* Dark theme: follows the operating system setting. Same contrast rule as the light theme. */
+@media (prefers-color-scheme: dark) {
+  :root {
+    --text: #e3ebe5;
+    --text-secondary: #c6d2c9;
+    --text-muted: #a9b8ad;
+    --text-subtle: #97a79b;
+    --on-accent: #0d1f1a;
+
+    --bg: #121816;
+    --surface: #1a211e;
+    --surface-alt: #1d2522;
+    --surface-sunken: #161d1a;
+    --surface-strong: #25302b;
+    --topbar-bg: rgba(18, 24, 22, 0.86);
+    --overlay: #000000a6;
+
+    --line: #2c3632;
+    --line-strong: #3e4a45;
+    --focus-ring: #74c7b2;
+
+    --accent: #74c7b2;
+    --accent-strong: #93d6c4;
+    --accent-soft: #1c3530;
+    --accent-line: #4f8f7d;
+    --accent-mark: #4f8c79;
+
+    --success: #93cf89;
+    --warning: #e2b46c;
+    --warning-soft: #2c2516;
+    --warning-line: #574828;
+    --warning-mark: #a6874a;
+    --danger: #f09a90;
+    --danger-soft: #311f1d;
+    --danger-line: #5c3431;
+    --info: #a5bdea;
+    --info-soft: #1b2433;
+    --info-line: #34425e;
+    --info-mark: #6a8ca0;
+    --purple: #c4b7ee;
+    --purple-soft: #252137;
+    --purple-mark: #7d70a6;
+
+    --shadow-faint: #00000033;
+    --shadow-soft: #00000059;
+    --shadow-strong: #00000080;
+  }
+}

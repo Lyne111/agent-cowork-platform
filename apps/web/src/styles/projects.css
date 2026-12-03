@@ -1,0 +1,212 @@
+/* Projects page: tool connections, project list, role profiles and rules. */
+.connection-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 17px;
+}
+.connection-card {
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface);
+  padding: 20px;
+}
+.provider-mark {
+  width: 34px;
+  height: 35px;
+  border-radius: 9px;
+  background: var(--surface-strong);
+  color: var(--text-muted);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: var(--fs-lg);
+  font-weight: 600;
+}
+.provider-antigravity {
+  background: var(--info-soft);
+  color: var(--info);
+}
+.provider-deepseek-harness {
+  background: var(--info-soft);
+  color: var(--info);
+}
+.connection-card h3 {
+  margin-top: 16px;
+  font-size: var(--fs-lg);
+}
+.connection-version {
+  margin-top: 6px;
+  color: var(--text-muted);
+  font-size: var(--fs-base);
+}
+.connection-issue {
+  line-height: 1.8;
+  margin-top: 12px;
+  overflow-wrap: anywhere;
+  color: var(--text-muted);
+  font-size: var(--fs-base);
+}
+.connection-card details {
+  margin-top: 13px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+}
+.connection-card summary,
+details > summary {
+  font-size: var(--fs-sm);
+  color: var(--text-muted);
+  cursor: pointer;
+}
+.capability-list {
+  font-size: var(--fs-sm);
+  margin: 13px 0;
+}
+.capability-list > div {
+  display: flex;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 6px 0;
+}
+.capability-list dt {
+  color: var(--text-muted);
+}
+.capability-list dd {
+  margin: 0;
+  color: var(--text-muted);
+}
+.diagnostic-list {
+  font-size: var(--fs-sm);
+  line-height: 1.9;
+  padding-left: 16px;
+  color: var(--text-muted);
+}
+.project-list {
+  display: flex;
+  flex-direction: column;
+}
+.project-row {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 18px 0;
+  border-top: 1px solid var(--line);
+}
+.project-icon {
+  width: 36px;
+  height: 38px;
+  background: var(--surface-sunken);
+  color: var(--success);
+  border-radius: 8px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+.project-description {
+  flex: 1;
+  min-width: 0;
+}
+.project-description strong {
+  font-size: var(--fs-base);
+  font-weight: 550;
+}
+.project-description .path-text {
+  display: flex;
+  margin-top: 4px;
+}
+.project-description code {
+  color: var(--text-muted);
+  font-size: var(--fs-sm);
+}
+.project-row > small {
+  font-size: var(--fs-xs);
+  white-space: nowrap;
+  color: var(--text-muted);
+}
+.storage-note {
+  border-top: 1px solid var(--line);
+  padding-top: 16px;
+  margin-top: 4px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  overflow-wrap: anywhere;
+  color: var(--text-muted);
+  font-size: var(--fs-sm);
+}
+.storage-note > span {
+  min-width: 0;
+}
+.storage-note code {
+  font-size: var(--fs-xs);
+}
+.profile-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 16px;
+}
+.profile-card {
+  padding: 18px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface);
+}
+.avatar {
+  height: 34px;
+  width: 34px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 50%;
+  background: var(--surface-strong);
+  color: var(--success);
+  font-size: var(--fs-base);
+  flex-shrink: 0;
+}
+.avatar.reviewer {
+  background: var(--info-soft);
+  color: var(--info);
+}
+.profile-card h3 {
+  margin: 12px 0 9px;
+  font-size: var(--fs-base);
+}
+.profile-card > p {
+  line-height: 1.9;
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  min-height: 57px;
+  color: var(--text-muted);
+  font-size: var(--fs-base);
+}
+.profile-card > .row-between:last-child {
+  margin-top: 15px;
+}
+.profile-card small {
+  color: var(--text-muted);
+  font-size: var(--fs-sm);
+}
+.disabled-profile {
+  opacity: 0.7;
+}
+.rule-list {
+  margin-top: 16px;
+}
+.rule-card {
+  border-top: 1px solid var(--line);
+  padding: 19px 0;
+}
+.rule-card:last-child {
+  padding-bottom: 0;
+}
+.rule-card > p {
+  font-size: var(--fs-base);
+  margin: 13px 0 10px;
+  color: var(--text-muted);
+}
+.rule-card > small {
+  color: var(--text-muted);
+  font-size: var(--fs-base);
+}
