@@ -1,4 +1,4 @@
-import Fastify from 'fastify';
+import Fastify, { type FastifyReply, type FastifyRequest } from 'fastify';
 import fastifyStatic from '@fastify/static';
 import { createHash } from 'node:crypto';
 import { mkdir, realpath } from 'node:fs/promises';
@@ -8,11 +8,11 @@ import { fileURLToPath } from 'node:url';
 import { Core } from '../../../packages/core/src/index.js';
 import type { Provider } from '../../../packages/protocol/src/index.js';
 import { probeProviders, type ProviderProbe } from '../../../packages/adapters/src/index.js';
-import { inspectProject, readArtifactFile, verifyArtifact } from '../../../packages/workspace/src/index.js';
+import { inspectProject, readArtifactFile, verifyArtifact, WorkspaceError } from '../../../packages/workspace/src/index.js';
 import { installSecurity } from './security.js';
 import { acquireInstanceLock } from './instance-lock.js';
 import { Scheduler, type RuntimeAdapter } from './scheduler.js';
-import { HttpError, bool, choice, ids, integer, object, optionalText, requestId, text } from './validation.js';
+import { HttpError, bool, choice, ids, integer, object, optionalRequestId, optionalText, requestId, text } from './validation.js';
 
 export interface ServerOptions {
   dataDir: string;
@@ -28,6 +28,30 @@ function contains(parent: string, child: string) {
   return rel === '' || (rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
 }
 
+function isHtmlNavigation(request: FastifyRequest): boolean {
+  if (request.method !== 'GET' && request.method !== 'HEAD') return false;
+  const mode = request.headers['sec-fetch-mode'];
+  const destination = request.headers['sec-fetch-dest'];
+  if (mode && mode !== 'navigate') return false;
+  if (destination && !['document', 'frame', 'iframe'].includes(String(destination))) return false;
+  let pathname: string;
+  try { pathname = decodeURIComponent(request.url.split('?', 1)[0]); }
+  catch { return false; }
+  if (/^\/(api|assets)(\/|$)/.test(pathname) || basename(pathname).includes('.')) return false;
+  return (request.headers.accept ?? '').split(',').some(range => {
+    const type = range.split(';', 1)[0].trim().toLowerCase();
+    const quality = /;\s*q\s*=\s*([^;]*)/i.exec(range);
+    return type === 'text/html' && (!quality || Number(quality[1]) > 0);
+  });
+}
+
+function sendError(error: unknown, reply: FastifyReply): void {
+  const e = error as { statusCode?: number; code?: string; message?: string } | null;
+  const status = typeof e?.statusCode === 'number' && e.statusCode >= 400 && e.statusCode < 600 ? e.statusCode : 500;
+  const code = typeof e?.code === 'string' && e.code ? e.code : 'INTERNAL_ERROR';
+  reply.status(status).send({ error: status === 500 ? '服务内部错误，请查看执行记录并重试。' : (e?.message || '请求失败。'), code });
+}
+
 export async function buildServer(options: ServerOptions) {
   const port = options.port ?? 3210;
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('Invalid server port.');
@@ -38,21 +62,21 @@ export async function buildServer(options: ServerOptions) {
   try { core = new Core(join(dataDir, 'workbench.sqlite')); }
   catch (error) { releaseLock(); throw error; }
   const scheduler = new Scheduler(core, dataDir, options.runtimes);
-  const app = Fastify({ logger: false, bodyLimit: 256 * 1024, trustProxy: false });
+  const app = Fastify({ logger: false, bodyLimit: 256 * 1024, trustProxy: false,
+    return503OnClosing: false, frameworkErrors: (error, _request, reply) => sendError(error, reply) });
   const probe = options.probe ?? (() => probeProviders());
   let connections: ProviderProbe[];
   try { connections = await probe(); await scheduler.restoreReviews(); }
   catch (error) { core.close(); releaseLock(); throw error; }
   const streams = new Set<() => void>();
 
-  app.setErrorHandler((error: unknown, _request, reply) => {
-    const e = error as { statusCode?: number; code?: string; message?: string };
-    const status = typeof e.statusCode === 'number' && e.statusCode >= 400 && e.statusCode < 600 ? e.statusCode : 500;
-    reply.status(status).send({ error: status === 500 ? '服务内部错误，请查看执行记录并重试。' : (e.message || '请求失败。'), code: e.code || 'INTERNAL_ERROR' });
+  app.setErrorHandler((error, _request, reply) => sendError(error, reply));
+  app.addHook('onRequest', async () => {
+    if (scheduler.isClosing) throw new HttpError('SERVER_CLOSING', '服务正在关闭。', 503);
   });
   const issuePairingCode = installSecurity(app, port);
 
-  app.get('/api/state', async () => ({ ...core.snapshot(), connections, dataDir }));
+  app.get('/api/state', async () => ({ ...core.snapshot(run => scheduler.supports(run.provider, run.role)), connections, dataDir }));
   app.post('/api/connections/probe', async request => {
     object(request.body, []);
     connections = await probe();
@@ -65,8 +89,11 @@ export async function buildServer(options: ServerOptions) {
     return core.addProject({ name: text(body.name, '项目名称', 120), path: info.path, baseCommit: info.baseCommit });
   });
   app.post('/api/profiles', async request => {
-    const body = object(request.body, ['id', 'name', 'role', 'provider', 'model', 'instructions', 'enabled', 'expectedVersion']);
+    const body = object(request.body, ['id', 'name', 'role', 'provider', 'model', 'instructions', 'enabled', 'expectedVersion', 'requestId']);
+    const key = optionalRequestId(body.requestId);
+    const replay = key !== undefined && core.hasCommand(key);
     const profile = core.saveProfile({
+      requestId: key,
       id: optionalText(body.id, '员工编号', 120), name: text(body.name, '员工名称', 120),
       role: choice(body.role, '职责', ['implementer', 'reviewer', 'acceptance'] as const),
       provider: choice(body.provider, '工具', ['codex', 'antigravity', 'deepseek-harness'] as const),
@@ -75,22 +102,24 @@ export async function buildServer(options: ServerOptions) {
       enabled: body.enabled === undefined ? undefined : bool(body.enabled, '启用状态'),
       expectedVersion: body.expectedVersion === undefined ? undefined : integer(body.expectedVersion, '档案版本', 1),
     });
-    if (profile.enabled) {
+    if (profile.enabled && !replay) {
       await scheduler.restoreReviews({ profileId: profile.id });
       scheduler.kick();
     }
     return profile;
   });
   app.post('/api/rules', async request => {
-    const body = object(request.body, ['id', 'scope', 'projectId', 'profileId', 'kind', 'content', 'source', 'confirmed', 'expectedVersion']);
-    if (body.confirmed !== true) throw new HttpError('CONFIRMATION_REQUIRED', '长期规则需要用户明确确认后保存。');
+    const body = object(request.body, ['id', 'scope', 'projectId', 'profileId', 'kind', 'content', 'source', 'confirmed', 'expectedVersion', 'requestId']);
+    const key = optionalRequestId(body.requestId);
+    if (body.confirmed !== true && !(key && core.hasCommand(key))) throw new HttpError('CONFIRMATION_REQUIRED', '长期规则需要用户明确确认后保存。');
     return core.saveRule({
+      requestId: key,
       id: optionalText(body.id, '规则编号', 120),
       scope: choice(body.scope, '规则范围', ['global', 'project', 'role'] as const),
       projectId: body.projectId == null ? undefined : text(body.projectId, '项目编号', 120),
       profileId: body.profileId == null ? undefined : text(body.profileId, '员工编号', 120),
       kind: choice(body.kind, '规则类型', ['rule', 'preference', 'fact', 'experience'] as const),
-      content: text(body.content, '规则内容'), source: optionalText(body.source, '来源', 2000), confirmed: true,
+      content: text(body.content, '规则内容'), source: optionalText(body.source, '来源', 2000), confirmed: body.confirmed === true,
       expectedVersion: body.expectedVersion === undefined ? undefined : integer(body.expectedVersion, '规则版本', 1),
     });
   });
@@ -149,8 +178,21 @@ export async function buildServer(options: ServerOptions) {
     return core.acceptTask({ requestId: requestId(body.requestId), taskId: request.params.id, expectedVersion: integer(body.version, '任务版本', 1), artifactId: text(body.artifactId, '成果版本', 120), comment: body.comment === '' ? '' : optionalText(body.comment, '验收意见') }, 'user');
   });
   app.post<{ Params: { id: string } }>('/api/tasks/:id/comment', async request => {
-    const body = object(request.body, ['text']);
-    return core.comment(request.params.id, text(body.text, '讨论内容'), 'user');
+    const body = object(request.body, ['text', 'requestId']);
+    return core.comment(request.params.id, text(body.text, '讨论内容'), 'user', optionalRequestId(body.requestId));
+  });
+  app.post<{ Params: { id: string } }>('/api/tasks/:id/continue-artifact', async request => {
+    const body = object(request.body, ['requestId', 'version', 'artifactId']);
+    const task = await core.continueArtifact({ taskId: request.params.id, requestId: requestId(body.requestId),
+      expectedVersion: integer(body.version, '任务版本', 1), artifactId: text(body.artifactId, '成果版本', 120) }, async artifact => {
+      try { return await verifyArtifact(artifact.path, artifact.hash); }
+      catch (error) {
+        if (error instanceof WorkspaceError) throw new HttpError(error.code, error.message, 409);
+        throw new HttpError('ARTIFACT_UNAVAILABLE', '无法读取或验证已登记的成果。', 409);
+      }
+    });
+    scheduler.kick();
+    return task;
   });
   app.post<{ Params: { id: string } }>('/api/tasks/:id/skip-review', async request => {
     const body = object(request.body, ['version', 'profileId', 'artifactId', 'reason']);
@@ -196,6 +238,7 @@ export async function buildServer(options: ServerOptions) {
     const after = request.headers['last-event-id'] ?? request.query.after ?? '0';
     if (typeof after !== 'string' || !/^\d+$/.test(after) || !Number.isSafeInteger(Number(after))) throw new HttpError('INVALID_CURSOR', '事件序号无效。');
     let cursor = Number(after);
+    let globalRevision = core.globalRevision();
     reply.hijack();
     reply.raw.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-store', 'Connection': 'keep-alive', 'X-Content-Type-Options': 'nosniff' });
     reply.raw.write(': connected\n\n');
@@ -204,6 +247,11 @@ export async function buildServer(options: ServerOptions) {
       for (const event of core.eventsAfter(cursor)) {
         reply.raw.write(`id: ${event.seq}\nevent: change\ndata: ${JSON.stringify(event)}\n\n`);
         cursor = event.seq;
+      }
+      const current = core.globalRevision();
+      if (current !== globalRevision) {
+        reply.raw.write('event: change\ndata: {"global":true}\n\n');
+        globalRevision = current;
       }
     };
     emit();
@@ -214,21 +262,22 @@ export async function buildServer(options: ServerOptions) {
   });
 
   const webDir = options.webDir ?? resolve(dirname(fileURLToPath(import.meta.url)), '../../web/dist');
-  if (existsSync(join(webDir, 'index.html'))) {
+  const webBuilt = existsSync(join(webDir, 'index.html'));
+  if (webBuilt) {
     await app.register(fastifyStatic, { root: webDir, index: ['index.html'] });
-    app.setNotFoundHandler(async (request, reply) => {
-      if (request.url.startsWith('/api/')) return reply.code(404).send({ error: '接口不存在。', code: 'NOT_FOUND' });
-      return reply.sendFile('index.html');
-    });
   } else {
-    app.get('/', async (_request, reply) => reply.code(503).type('text/plain; charset=utf-8').send('网页尚未构建。请在项目目录执行 npm run build，然后重新启动。'));
+    app.get('/', async () => { throw new HttpError('WEB_NOT_BUILT', '网页尚未构建。请在项目目录执行 npm run build，然后重新启动。', 503); });
   }
+  app.setNotFoundHandler(async (request, reply) => {
+    if (webBuilt && isHtmlNavigation(request)) return reply.sendFile('index.html');
+    throw new HttpError('NOT_FOUND', '请求的资源不存在。', 404);
+  });
   app.addHook('preClose', async () => {
     for (const close of streams) close();
+    await scheduler.close();
   });
   app.addHook('onClose', async () => {
-    try { await scheduler.close(); }
-    finally { try { core.close(); } finally { releaseLock(); } }
+    try { core.close(); } finally { releaseLock(); }
   });
   scheduler.kick();
   return { app, core, scheduler, dataDir, issuePairingCode };

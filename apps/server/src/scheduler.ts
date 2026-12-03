@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { basename, dirname, join } from 'node:path';
 import { readFile } from 'node:fs/promises';
-import type { Core } from '../../../packages/core/src/index.js';
+import { dispatchBlock, type Core } from '../../../packages/core/src/index.js';
 import type { Provider, Run, RunRole, Usage } from '../../../packages/protocol/src/index.js';
 import { captureArtifact, createTaskWorkspace, verifyArtifact } from '../../../packages/workspace/src/index.js';
 import { HttpError } from './validation.js';
@@ -32,6 +32,7 @@ export class Scheduler {
   private running = false;
   private closing = false;
   private closed = false;
+  private preparing = new Set<string>();
   private active = new Map<string, RuntimeAdapter>();
   private cancellationSent = new Set<string>();
   private answers = new Map<string, WaitingAnswer>();
@@ -39,7 +40,9 @@ export class Scheduler {
 
   constructor(private core: Core, private dataDir: string, private runtimes: Partial<Record<Provider, RuntimeAdapter>> = {}, private services: { capture?: typeof captureArtifact } = {}) {}
 
-  isTaskBusy(taskId: string) { return [...this.active.keys()].some(runId => this.core.getRun(runId).taskId === taskId); }
+  get isClosing() { return this.closing; }
+
+  isTaskBusy(taskId: string) { return [...this.preparing, ...this.active.keys()].some(runId => this.core.getRun(runId).taskId === taskId); }
 
   private waitForAnswer(record: { id: string; runId: string; status: 'pending' | 'answered' | 'expired'; answer: string | null }): Promise<string> {
     if (record.status === 'answered' && record.answer !== null) return Promise.resolve(record.answer);
@@ -53,8 +56,10 @@ export class Scheduler {
     return promise;
   }
 
+  supports(provider: Provider, role: RunRole) { return this.runtimes[provider]?.supports(role) === true; }
+
   ensureAvailable(provider: Provider, role: RunRole) {
-    if (!this.runtimes[provider]?.supports(role)) throw new HttpError('PROVIDER_UNVERIFIED', `${provider} 的${role === 'implement' ? '执行' : '只读复核'}能力尚未完成真实兼容性验证，当前不能派单。请先按 docs/compatibility.md 完成验证。`, 409);
+    if (!this.supports(provider, role)) throw new HttpError('PROVIDER_UNVERIFIED', `${provider} 的${role === 'implement' ? '执行' : '只读复核'}能力尚未完成真实兼容性验证，当前不能派单。请先按 docs/compatibility.md 完成验证。`, 409);
   }
 
   kick() {
@@ -64,7 +69,7 @@ export class Scheduler {
       try {
         for (;;) {
           if (this.closing) return;
-          const run = this.core.claimNext(candidate => this.runtimes[candidate.provider]?.supports(candidate.role) === true);
+          const run = this.core.claimNext(candidate => this.supports(candidate.provider, candidate.role));
           if (!run) return;
           await this.execute(run);
         }
@@ -116,9 +121,8 @@ export class Scheduler {
 
   private async execute(run: Run) {
     let submitted = false;
+    this.preparing.add(run.id);
     try {
-      this.ensureAvailable(run.provider, run.role);
-      const runtime = this.runtimes[run.provider]!;
       if (run.role === 'implement') {
         await createTaskWorkspace(run.context.project.path, run.context.project.baseCommit, dirname(run.workspacePath), basename(run.workspacePath));
       } else {
@@ -127,11 +131,16 @@ export class Scheduler {
         const verified = await verifyArtifact(artifact.path, artifact.hash);
         if (verified.snapshotPath !== run.workspacePath || verified.runId !== artifact.runId) throw new Error('复核工作区与已登记成果不匹配。');
       }
-      // User may have requested stop while Git preparation was in progress.
-      if (['stopping', 'stopped'].includes(this.core.getRun(run.id).status)) {
-        if (this.core.getRun(run.id).status !== 'stopped') this.event(run, 'run.stopped', '原生投递尚未开始，已确认停止。', { status: 'stopped', evidence: 'No native request sent.' });
+      if (this.closed) return;
+      const latest = this.core.getRun(run.id);
+      const task = this.core.getTask(run.taskId);
+      const runtime = this.runtimes[latest.provider];
+      if (this.closing || latest.status !== 'sending' || !runtime
+          || dispatchBlock(latest, task, this.core.getProfile(latest.profileId), false, candidate => runtime.supports(candidate.role))) {
+        this.core.stopBeforeSubmit(run.id, '执行准备期间派单条件已变化，已确认未向工具投递。');
         return;
       }
+      this.preparing.delete(run.id);
       this.active.set(run.id, runtime);
       submitted = true;
       const result = await runtime.submit(run, {
@@ -151,23 +160,26 @@ export class Scheduler {
       });
       if (this.closed) return;
       if (!result.evidence?.trim()) throw new Error('工具未提供终态证据，执行结果待核实。');
+      if (run.role === 'review' && result.status === 'succeeded') {
+        this.core.recordSuccessfulReview(run.id, result);
+        return;
+      }
       this.event(run, `run.${result.status}`, result.summary || result.evidence, { status: result.status, evidence: result.evidence, usage: result.usage });
       if (result.status !== 'succeeded') return;
-      if (run.role === 'implement') {
-        const captured = await (this.services.capture ?? captureArtifact)({ workspacePath: run.workspacePath, baseCommit: run.context.project.baseCommit, artifactRoot: join(this.dataDir, 'artifacts'), artifactId: randomUUID(), runId: run.id, summary: result.summary });
-        const verified = await verifyArtifact(captured.path, captured.artifactHash);
-        const diff = await readFile(verified.diffPath, 'utf8');
-        if (this.closed) return;
-        this.core.addArtifact({ runId: run.id, path: verified.path, hash: verified.artifactHash, files: verified.manifest,
-          summary: captured.summary, diff, baseCommit: verified.baseCommit }, verified.snapshotPath);
-      } else {
-        if (!result.review || !run.artifactId) throw new Error('复核执行没有返回有效意见。');
-        this.core.addReview({ runId: run.id, artifactId: run.artifactId, ...result.review });
-      }
+      const captured = await (this.services.capture ?? captureArtifact)({ workspacePath: run.workspacePath, baseCommit: run.context.project.baseCommit, artifactRoot: join(this.dataDir, 'artifacts'), artifactId: randomUUID(), runId: run.id, summary: result.summary });
+      const verified = await verifyArtifact(captured.path, captured.artifactHash);
+      const diff = await readFile(verified.diffPath, 'utf8');
+      if (this.closed) return;
+      this.core.addArtifact({ runId: run.id, path: verified.path, hash: verified.artifactHash, files: verified.manifest,
+        summary: captured.summary, diff, baseCommit: verified.baseCommit }, verified.snapshotPath);
     } catch (error) {
       if (this.closed) return;
       const message = error instanceof Error ? error.message : '执行发生错误。';
       const latest = this.core.getRun(run.id);
+      if (!submitted && latest.status !== 'sending') {
+        this.core.stopBeforeSubmit(run.id, '准备已中止，已确认未向工具投递。');
+        return;
+      }
       if (!['succeeded', 'failed', 'stopped'].includes(latest.status)) {
         this.event(run, submitted ? 'run.unverified' : 'run.prepare_failed', message, { status: submitted ? 'unverified' : 'failed', evidence: submitted ? undefined : 'Preparation failed before any native submission.' });
       } else {
@@ -182,6 +194,7 @@ export class Scheduler {
         }
       }
     } finally {
+      this.preparing.delete(run.id);
       this.active.delete(run.id);
       this.cancellationSent.delete(run.id);
       for (const [id, waiting] of this.answers) {
@@ -214,13 +227,16 @@ export class Scheduler {
   }
 
   async stopAll() {
-    const groups = this.core.requestStopAll();
-    for (const run of groups.flat()) this.cancelActive(run);
-    return groups;
+    const result = this.core.requestStopAllWithCount();
+    for (const run of result.groups.flat()) this.cancelActive(run);
+    return result;
   }
 
   async close() {
     this.closing = true;
+    for (const runId of this.preparing) {
+      this.core.stopBeforeSubmit(runId, '服务关闭，已确认未向工具投递。');
+    }
     for (const runId of this.active.keys()) {
       const run = this.core.getRun(runId);
       if (!['succeeded', 'failed', 'stopped'].includes(run.status)) this.cancelActive(run);

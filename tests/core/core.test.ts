@@ -4,6 +4,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Core } from '../../packages/core/src/index.js';
+import { Store } from '../../packages/core/src/store.js';
 import type { Task, Run } from '../../packages/protocol/src/index.js';
 
 function fixture(t: test.TestContext) {
@@ -110,10 +111,61 @@ test('global stop only freezes tasks with unfinished runs and reuses the same in
   assert.equal(f.core.claimNext(), null);
 });
 
+test('a stop scope survives restart and resume starts a fresh scope even after ordinary pause', t => {
+  const f = fixture(t);
+  const first = f.queue(f.task());
+  f.core.setPaused(true);
+  f.core.stopAll();
+  assert.equal(f.core.getRun(first.id).status, 'stopped');
+  const later = f.queue(f.task());
+  f.restart();
+  f.core.stopAll();
+  assert.equal(f.core.getRun(later.id).status, 'queued');
+  assert.equal(f.core.getTask(later.taskId).frozen, false);
+  f.core.setPaused(false);
+  f.core.stopAll();
+  assert.equal(f.core.getRun(later.id).status, 'stopped');
+});
+
 test('cancel intent stays blocked until original execution ends; unsent runs cancel immediately',t=>{
   const f=fixture(t);const task=f.task();const run=f.queue(task);f.core.claimNext();f.core.requestStop(task.id,true);
   assert.equal(f.core.getTask(task.id).status,'blocked');f.core.confirmResult({runId:run.id,status:'stopped',evidence:'Confirmed process exit'});assert.equal(f.core.getTask(task.id).status,'cancelled');
   const queuedTask=f.task();const queued=f.queue(queuedTask);f.core.requestStop(queuedTask.id,true);assert.equal(f.core.getRun(queued.id).status,'stopped');assert.equal(f.core.getTask(queuedTask.id).status,'cancelled');
+});
+
+test('a queued review skip loses to a claim and rolls back invalid decisions', t => {
+  const f = fixture(t);
+  const task = f.task(['harness-reviewer', 'antigravity-checker']);
+  const writer = f.queue(task);
+  f.core.claimNext(); f.finish(writer);
+  const artifact = f.artifact(writer);
+  const [first, second] = f.core.snapshot().runs.filter(r => r.role === 'review');
+  const decision = { taskId: task.id, artifactId: artifact.id, profileId: first.profileId, expectedVersion: f.core.getTask(task.id).version, reason: 'Checked' };
+  assert.throws(() => f.core.skipReview({ ...decision, reason: '' }), { code: 'INVALID_INPUT' });
+  assert.equal(f.core.getRun(first.id).status, 'queued');
+  assert.equal(f.core.snapshot().commands.find(c => c.runId === first.id)?.status, 'pending');
+  assert.equal(f.core.claimNext()?.id, first.id);
+  assert.throws(() => f.core.skipReview(decision), { code: 'RUN_ACTIVE' });
+  f.core.skipReview({ ...decision, profileId: second.profileId });
+  f.restart();
+  assert.throws(() => f.core.skipReview({ ...decision, expectedVersion: f.core.getTask(task.id).version }));
+  assert.equal(f.core.getRun(first.id).status, 'unverified');
+  assert.equal(f.core.snapshot().reviews.length, 1);
+});
+
+test('the last review receipt after cancellation preserves exit evidence without requesting a decision', t => {
+  const f = fixture(t);
+  const task = f.task(['harness-reviewer']);
+  const writer = f.queue(task);
+  f.core.claimNext(); f.finish(writer); f.artifact(writer);
+  const review = f.core.claimNext()!;
+  f.core.requestStop(task.id, true);
+  const cursor = f.core.snapshot().lastEventSeq;
+  f.core.recordSuccessfulReview(review.id, { evidence: 'Original exit.', review: { verdict: 'pass', text: 'Late opinion.' } });
+  assert.equal(f.core.getTask(task.id).status, 'cancelled');
+  assert.equal(f.core.getRun(review.id).evidence, 'Original exit.');
+  assert.deepEqual(f.core.snapshot().reviews, []);
+  assert.deepEqual(f.core.eventsAfter(cursor).map(event => event.type), ['run.succeeded']);
 });
 
 test('fixed artifact reviews lead to user-only acceptance; model objections are preserved',t=>{
@@ -208,6 +260,35 @@ for (const first of ['question', 'approval'] as const) {
     assert.equal(f.core.snapshot().questions.find(q => q.id === question.id)?.status, 'answered');
   });
 }
+
+test('startup expires v0.2.0 pending requests on already unverified runs without touching answers or stop evidence', t => {
+  const f = fixture(t);
+  const run = f.queue(f.task());
+  f.core.claimNext();
+  const question = (nativeId: string) => f.core.addQuestion({ runId: run.id, nativeId, prompt: 'Question?' });
+  const approval = (nativeId: string) => f.core.addApproval({ runId: run.id, nativeId, prompt: 'Approve?', kind: 'edit', options: ['allow'] });
+  const answeredQuestion = f.core.answerQuestion(question('answered-q').id, 'Recorded answer');
+  const answeredApproval = f.core.answerApproval(approval('answered-a').id, 'allow');
+  const pendingQuestion = question('old-q');
+  const pendingApproval = approval('old-a');
+  f.core.requestStop(run.taskId);
+  f.core.recordEvent({ id: 'lost', runId: run.id, source: 'system', type: 'run.unverified', status: 'unverified',
+    text: 'Original native transport disconnected.', evidence: 'Original stop was not confirmed.' });
+  const before = f.core.snapshot();
+  const legacy = new Store(join(f.dir, 'state.sqlite'));
+  try {
+    legacy.transaction(() => { legacy.put('questions', pendingQuestion); legacy.put('approvals', pendingApproval); });
+  } finally { legacy.close(); }
+  for (let i = 0; i < 2; i++) {
+    const state = f.restart().snapshot();
+    assert.deepEqual(state.questions, [answeredQuestion, { ...pendingQuestion, status: 'expired' }]);
+    assert.deepEqual(state.approvals, [answeredApproval, { ...pendingApproval, status: 'expired' }]);
+    assert.deepEqual(state.tasks, before.tasks);
+    assert.deepEqual(state.runs, before.runs);
+    assert.deepEqual(state.commands, before.commands);
+    assert.deepEqual(state.events, before.events);
+  }
+});
 
 test('verified recovery can track the original run while explicit stop freezes remain intact',t=>{
   const f=fixture(t);const task=f.task();const run=f.queue(task);f.core.claimNext();

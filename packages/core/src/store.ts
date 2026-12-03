@@ -35,6 +35,7 @@ export class Store {
         CREATE UNIQUE INDEX IF NOT EXISTS one_writer_per_workspace ON runs(workspace) WHERE role='implement' AND status NOT IN ('succeeded','failed','stopped');
         CREATE TABLE IF NOT EXISTS commands (id TEXT PRIMARY KEY, task_id TEXT REFERENCES tasks(id), run_id TEXT REFERENCES runs(id), status TEXT NOT NULL, data TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS events (seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE, task_id TEXT NOT NULL REFERENCES tasks(id), run_id TEXT REFERENCES runs(id), data TEXT NOT NULL);
+        CREATE INDEX IF NOT EXISTS events_by_run ON events(run_id, seq);
         CREATE TABLE IF NOT EXISTS artifacts (id TEXT PRIMARY KEY, task_id TEXT NOT NULL REFERENCES tasks(id), run_id TEXT NOT NULL UNIQUE REFERENCES runs(id), version INTEGER NOT NULL, data TEXT NOT NULL, UNIQUE(task_id,version));
         CREATE TABLE IF NOT EXISTS reviews (id TEXT PRIMARY KEY, task_id TEXT NOT NULL REFERENCES tasks(id), run_id TEXT UNIQUE REFERENCES runs(id), artifact_id TEXT NOT NULL REFERENCES artifacts(id), profile_id TEXT NOT NULL REFERENCES profiles(id), data TEXT NOT NULL, UNIQUE(artifact_id,profile_id));
         CREATE TABLE IF NOT EXISTS approvals (id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES runs(id), native_id TEXT NOT NULL, data TEXT NOT NULL, UNIQUE(run_id,native_id));
@@ -45,15 +46,27 @@ export class Store {
       `);
     });
   }
-  transaction<T>(action: () => T): T {
+  transaction<T>(action: () => T, mode: 'read' | 'write' = 'write'): T {
     if (this.depth) return action();
-    this.db.exec('BEGIN IMMEDIATE'); this.depth++;
+    this.db.exec(mode === 'read' ? 'BEGIN' : 'BEGIN IMMEDIATE'); this.depth++;
     try { const result = action(); this.db.exec('COMMIT'); return result; }
-    catch (error) { this.db.exec('ROLLBACK'); throw error; }
+    catch (error) {
+      // SQLite may already have rolled the transaction back. Preserve the original write error.
+      if (this.db.isTransaction) this.db.exec('ROLLBACK');
+      throw error;
+    }
     finally { this.depth--; }
   }
   all<T>(table: Table): T[] {
     return (this.db.prepare(`SELECT data FROM ${table} ORDER BY rowid`).all() as { data: string }[]).map(row => JSON.parse(row.data) as T);
+  }
+  forTask<T>(table: 'runs' | 'reviews', taskId: string): T[] {
+    const rows = this.db.prepare(`SELECT data FROM ${table} WHERE task_id=? ORDER BY rowid`).all(taskId) as { data: string }[];
+    return rows.map(row => JSON.parse(row.data) as T);
+  }
+  forRun<T>(table: 'commands' | 'approvals' | 'questions', runId: string): T[] {
+    const rows = this.db.prepare(`SELECT data FROM ${table} WHERE run_id=? ORDER BY rowid`).all(runId) as { data: string }[];
+    return rows.map(row => JSON.parse(row.data) as T);
   }
   get<T>(table: Table, id: string): T | undefined {
     const row = this.db.prepare(`SELECT data FROM ${table} WHERE id=?`).get(id) as { data: string } | undefined;
@@ -79,6 +92,24 @@ export class Store {
   eventsAfter(seq: number): Event[] {
     return (this.db.prepare('SELECT seq,data FROM events WHERE seq>? ORDER BY seq').all(seq) as { seq: number; data: string }[]).map(row => ({ ...JSON.parse(row.data), seq: row.seq } as Event));
   }
+  taskEvents(taskId: string): Event[] {
+    const rows = this.db.prepare('SELECT seq,data FROM events WHERE task_id=? ORDER BY seq').all(taskId) as { seq: number; data: string }[];
+    return rows.map(row => ({ ...JSON.parse(row.data), seq: row.seq } as Event));
+  }
+  /** Each artifact has one writer. Its durable user decision closes the queue at that event sequence. */
+  reviewInContinuationScope(artifactId: string, runId?: string): boolean {
+    const decision = this.db.prepare(`
+      SELECT e.seq FROM artifacts a JOIN events e ON e.run_id=a.run_id AND e.task_id=a.task_id
+      WHERE a.id=? AND json_extract(e.data, '$.type')='task.artifact_continued'
+        AND json_extract(e.data, '$.source')='user' ORDER BY e.seq LIMIT 1
+    `).get(artifactId);
+    if (!decision) return true;
+    if (!runId) return false;
+    return !!this.db.prepare(`
+      SELECT 1 FROM events WHERE run_id=? AND seq<? AND json_extract(data, '$.type')='run.queued'
+        AND json_extract(data, '$.source')='system' LIMIT 1
+    `).get(runId, decision.seq);
+  }
   hasPendingRequest(runId: string): boolean {
     return !!this.db.prepare(`
       SELECT 1 FROM approvals WHERE run_id = ? AND json_extract(data, '$.status') = 'pending'
@@ -86,6 +117,15 @@ export class Store {
       SELECT 1 FROM questions WHERE run_id = ? AND json_extract(data, '$.status') = 'pending'
       LIMIT 1
     `).get(runId, runId);
+  }
+  expireUnverifiedRequests(): void {
+    for (const table of ['approvals', 'questions']) {
+      this.db.prepare(`
+        UPDATE ${table} SET data=json_set(data, '$.status', 'expired')
+        WHERE run_id IN (SELECT id FROM runs WHERE status='unverified')
+          AND json_extract(data, '$.status')='pending'
+      `).run();
+    }
   }
   setting<T>(key: string, fallback: T): T {
     const row = this.db.prepare('SELECT value FROM settings WHERE key=?').get(key) as { value: string } | undefined;

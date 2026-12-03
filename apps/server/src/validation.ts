@@ -44,3 +44,10 @@ export function requestId(value: unknown): string {
   if (!/^[a-zA-Z0-9._:-]+$/.test(id)) throw new HttpError('INVALID_INPUT', 'requestId 格式无效。');
   return id;
 }
+
+export function optionalRequestId(value: unknown): string | undefined {
+  if (value === undefined) return undefined;
+  const id = requestId(value);
+  if (id !== value) throw new HttpError('INVALID_INPUT', 'requestId 格式无效。');
+  return id;
+}
