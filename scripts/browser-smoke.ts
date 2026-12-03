@@ -726,6 +726,53 @@ try {
   await page.getByRole('button', { name: '刷新记录', exact: true }).click();
   await page.getByRole('status').filter({ hasText: '已获取最新记录' }).waitFor();
 
+  // Acceptance modal preserves comment and offers viewing latest artifact on STALE_ARTIFACT conflict.
+  let acceptConflictTriggered = false;
+  const acceptStateHandler = async (route: Parameters<Parameters<typeof page.route>[1]>[0]) => {
+    const response = await route.fetch();
+    const body = await response.json();
+    const targetTask = body.tasks.find((item: { id: string }) => item.id === task.id);
+    const v1Artifact = body.artifacts.find((item: { taskId: string }) => item.taskId === task.id);
+    if (targetTask && v1Artifact && acceptConflictTriggered) {
+      targetTask.version = targetTask.version + 1;
+      targetTask.artifactId = 'accept-v2';
+      body.artifacts.push({ ...v1Artifact, id: 'accept-v2', version: 2, summary: '第二版最新成果' });
+    }
+    await route.fulfill({ response, json: body });
+  };
+  const acceptPostHandler = async (route: Parameters<Parameters<typeof page.route>[1]>[0]) => {
+    acceptConflictTriggered = true;
+    await route.fulfill({
+      status: 409,
+      contentType: 'application/json',
+      body: JSON.stringify({ error: '成果版本已更新，请核对最新成果。', code: 'STALE_ARTIFACT' }),
+    });
+  };
+  await page.route('**/api/state', acceptStateHandler);
+  await page.route(/\/api\/tasks\/[^/]+\/accept$/, acceptPostHandler);
+  await page.getByRole('button', { name: '验收当前成果', exact: true }).click();
+  await page.getByRole('dialog').waitFor({ state: 'visible' });
+  await page.getByLabel('验收意见（可选）', { exact: true }).fill('验收第一版意见');
+  await page.getByLabel('我已检查对应成果、证据和复核意见，确认接受这一版').check();
+  await page.getByRole('button', { name: '确认通过验收', exact: true }).click();
+  await page.getByRole('button', { name: '查看最新成果', exact: true }).waitFor();
+  assert(await page.getByRole('button', { name: '确认通过验收', exact: true }).isDisabled());
+  assert.equal(await page.getByLabel('验收意见（可选）', { exact: true }).inputValue(), '验收第一版意见');
+  await page.getByRole('button', { name: '查看最新成果', exact: true }).click();
+  await page.getByRole('dialog').getByText('第二版最新成果', { exact: true }).waitFor();
+  assert.equal(
+    await page.getByLabel('我已检查对应成果、证据和复核意见，确认接受这一版').isChecked(),
+    false,
+    'Confirmation checkbox must reset after refreshing to latest artifact.',
+  );
+  assert.equal(await page.getByLabel('验收意见（可选）', { exact: true }).inputValue(), '验收第一版意见');
+  await page.getByRole('button', { name: '关闭弹窗', exact: true }).click();
+  await page.getByRole('dialog').waitFor({ state: 'hidden' });
+  await page.unroute('**/api/state', acceptStateHandler);
+  await page.unroute(/\/api\/tasks\/[^/]+\/accept$/, acceptPostHandler);
+  await page.getByRole('button', { name: '刷新记录', exact: true }).click();
+  await page.getByRole('status').filter({ hasText: '已获取最新记录' }).waitFor();
+
   assert.deepEqual(errors, [], 'Browser must not report uncaught runtime errors.');
   console.log('Browser smoke passed: pairing, reload, SSE reconnection, rule export, artifact preview/download, project and task workflows, desktop/mobile layout.');
 } catch (error) {

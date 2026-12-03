@@ -1252,27 +1252,58 @@ export function AcceptanceForm({
   task,
   busy,
   mutate,
+  onRefresh,
+  clearError,
   done,
 }: {
   state: AppState;
-  task: Task;
+  task: WebTask;
   busy: boolean;
   mutate: Mutate;
+  onRefresh: () => Promise<AppState>;
+  clearError: () => void;
   done: () => void;
 }) {
   const intent = useIdempotentIntent();
+  const [targetTask, setTargetTask] = useState(task);
   const [submitting, setSubmitting] = useState(false);
+  const [refreshingLatest, setRefreshingLatest] = useState(false);
+  const [staleConflict, setStaleConflict] = useState(false);
   const [comment, setComment] = useState('');
   const [confirmed, setConfirmed] = useState(false);
-  const artifact = state.artifacts.find((artifact) => artifact.id === task.artifactId);
+  const liveTask = state.tasks.find((item) => item.id === targetTask.id);
+  const liveChanged = Boolean(
+    liveTask && (liveTask.version !== targetTask.version || liveTask.artifactId !== targetTask.artifactId),
+  );
+  const stale = staleConflict || liveChanged;
+  const notAwaiting = targetTask.status !== 'awaiting_acceptance';
+  const artifact = state.artifacts.find((artifact) => artifact.id === targetTask.artifactId);
+
+  async function viewLatestArtifact() {
+    setRefreshingLatest(true);
+    try {
+      const latest = await onRefresh();
+      const nextTask = latest.tasks.find((item) => item.id === targetTask.id);
+      if (nextTask) setTargetTask(nextTask);
+      setStaleConflict(false);
+      setConfirmed(false);
+      intent.clear();
+      clearError();
+    } catch {
+      // 刷新失败由外层 refreshError 提示
+    } finally {
+      setRefreshingLatest(false);
+    }
+  }
+
   async function submit(event: FormEvent) {
     event.preventDefault();
-    if (!intent.begin()) return;
+    if (stale || notAwaiting || !intent.begin()) return;
     setSubmitting(true);
     try {
-      const payload = { version: task.version, artifactId: task.artifactId, comment };
+      const payload = { version: targetTask.version, artifactId: targetTask.artifactId, comment };
       const result = await mutate(
-        `/api/tasks/${task.id}/accept`,
+        `/api/tasks/${targetTask.id}/accept`,
         { ...payload, requestId: intent.requestIdForPayload(payload) },
         '已验收指定成果版本',
       );
@@ -1281,6 +1312,10 @@ export function AcceptanceForm({
         done();
       } else if (result.outcome === 'rejected') {
         intent.clear();
+        if (result.code === 'STALE_VERSION' || result.code === 'STALE_ARTIFACT') {
+          setStaleConflict(true);
+          setConfirmed(false);
+        }
       }
     } finally {
       setSubmitting(false);
@@ -1290,9 +1325,32 @@ export function AcceptanceForm({
   return (
     <form onSubmit={submit}>
       <p className="form-intro">
-        你正在验收 <strong>{task.title}</strong> 的成果 <strong>v{artifact?.version}</strong>
+        你正在验收 <strong>{targetTask.title}</strong> 的成果 <strong>v{artifact?.version ?? '?'}</strong>
         。如成果在打开此页面后发生变化，服务会拒绝过期的验收。
       </p>
+      {stale && (
+        <div className="callout warning" role="alert">
+          <div>
+            任务版本或固定成果已更新，当前弹窗中的成果（v{artifact?.version ?? '?'}，任务 v{targetTask.version}
+            ）已过期。原验收意见已保留，请先查看最新成果后再重新确认。
+          </div>
+          <div className="diff-guard-actions">
+            <button
+              type="button"
+              className="button small subtle"
+              disabled={busy || submitting || refreshingLatest}
+              onClick={() => void viewLatestArtifact()}
+            >
+              {refreshingLatest ? '正在刷新…' : '查看最新成果'}
+            </button>
+          </div>
+        </div>
+      )}
+      {!stale && notAwaiting && (
+        <div className="callout warning" role="alert">
+          当前任务状态已变更为「{taskLabels[targetTask.status]}」，不再处于该成果待验收阶段。
+        </div>
+      )}
       <div className="callout">
         <strong>成果摘要</strong>
         <p className="preserve-text">{artifact?.summary || '无摘要'}</p>
@@ -1302,11 +1360,21 @@ export function AcceptanceForm({
         <textarea autoFocus rows={4} value={comment} onChange={(e) => setComment(e.target.value)} maxLength={16000} />
       </Field>
       <label className="check-row">
-        <input type="checkbox" required checked={confirmed} onChange={(e) => setConfirmed(e.target.checked)} />
+        <input
+          type="checkbox"
+          required
+          disabled={stale || notAwaiting}
+          checked={confirmed}
+          onChange={(e) => setConfirmed(e.target.checked)}
+        />
         我已检查对应成果、证据和复核意见，确认接受这一版
       </label>
       <div className="form-actions">
-        <button type="submit" className="button primary" disabled={busy || submitting || !confirmed || !artifact}>
+        <button
+          type="submit"
+          className="button primary"
+          disabled={busy || submitting || refreshingLatest || stale || notAwaiting || !confirmed || !artifact}
+        >
           确认通过验收
         </button>
       </div>

@@ -824,7 +824,15 @@ export function App() {
           ) : modal.type === 'rule' ? (
             <RuleForm state={state} busy={busy} mutate={mutate} done={() => setModal(null)} rule={modal.rule} />
           ) : modal.type === 'accept' ? (
-            <AcceptanceForm state={state} task={modal.task} busy={busy} mutate={mutate} done={() => setModal(null)} />
+            <AcceptanceForm
+              state={state}
+              task={modal.task}
+              busy={busy}
+              mutate={mutate}
+              onRefresh={refresh}
+              clearError={() => setError('')}
+              done={() => setModal(null)}
+            />
           ) : modal.type === 'continue-artifact' ? (
             <ContinueArtifactForm
               state={state}
