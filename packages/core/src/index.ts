@@ -148,7 +148,7 @@ export class Core {
       this.bump(task,{frozen:true,freezeReason:'stop',cancelRequested:cancel||task.cancelRequested,status:'blocked'});
       for(const run of active) {
         this.expireRequests(run.id);
-        if(run.status==='queued') this.stopQueuedRun(run);
+        if(run.status==='queued') this.stopUnsentRun(run);
         else if(run.status!=='unverified') this.store.put('runs',{...run,status:'stopping',updatedAt:now()});
       }
       this.log(task,cancel?'task.cancel_requested':'task.stop_requested','user','Future dispatch frozen; waiting for execution stop evidence.');this.refreshTask(taskId);
@@ -182,6 +182,16 @@ export class Core {
     });
   }
   stopAll(): Run[] { return this.requestStopAll().flat(); }
+  /** The scheduler still owns preparation and has not called the native runtime. */
+  stopBeforeSubmit(runId: string, reason: string): void {
+    this.store.transaction(() => {
+      const run = this.getRun(runId);
+      if (run.status !== 'sending' && run.status !== 'stopping') return;
+      this.stopUnsentRun(run);
+      this.log(this.getTask(run.taskId), 'run.stopped', 'system', reason, run.id);
+      this.refreshTask(run.taskId);
+    });
+  }
   recover(): number {
     return this.store.transaction(()=>{
       const affected=this.store.all<Run>('runs').filter(r=>!terminal(r.status)&&r.status!=='queued'&&r.status!=='unverified');
@@ -284,7 +294,7 @@ export class Core {
       const task = this.getTask(taskId);
       assert(!['completed','cancelled'].includes(task.status),'TASK_CLOSED','Closed task cannot be blocked.');
       for (const run of this.taskRuns(taskId)) {
-        if (run.status === 'queued') this.stopQueuedRun(run);
+        if (run.status === 'queued') this.stopUnsentRun(run);
       }
       const updated = this.bump(task, { frozen: true, freezeReason: 'error', status: 'blocked' });
       this.log(updated, 'task.blocked', 'system', text(reason, 'Block reason'));
@@ -365,7 +375,7 @@ export class Core {
       this.store.put('runs', { ...run, status: 'running', updatedAt: now() });
     }
   }
-  private stopQueuedRun(run: Run): void {
+  private stopUnsentRun(run: Run): void {
     this.store.put('runs', { ...run, status: 'stopped', evidence: 'Cancelled before dispatch; no native operation was sent.', updatedAt: now() });
     this.commandStatus(run.id, 'cancelled');
   }

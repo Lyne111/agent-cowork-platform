@@ -225,10 +225,10 @@ export async function buildServer(options: ServerOptions) {
   }
   app.addHook('preClose', async () => {
     for (const close of streams) close();
+    await scheduler.close();
   });
   app.addHook('onClose', async () => {
-    try { await scheduler.close(); }
-    finally { try { core.close(); } finally { releaseLock(); } }
+    try { core.close(); } finally { releaseLock(); }
   });
   scheduler.kick();
   return { app, core, scheduler, dataDir, issuePairingCode };

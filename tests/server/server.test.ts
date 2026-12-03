@@ -244,6 +244,44 @@ test('a live review with no verdict leaves other reviewers and manual resolution
   } finally { await f.cleanup(); }
 });
 
+for (const change of ['disable profile', 'lose capability', 'freeze task', 'close scheduler'] as const) {
+  test(`review preparation does not submit after ${change}`, async () => {
+    let available = true;
+    let submissions = 0;
+    let cancellations = 0;
+    const runtime: RuntimeAdapter = {
+      supports: () => available,
+      async submit() { submissions++; return { status: 'succeeded', evidence: 'Fixture finished.' }; },
+      async cancel() { cancellations++; },
+    };
+    const f = await fixture({ 'deepseek-harness': runtime });
+    try {
+      const { task, artifact, snapshot } = await legacyHandoff(f);
+      const profile = f.core.getProfile(task.reviewerIds[0]);
+      const enabled = f.core.saveProfile({ ...profile, expectedVersion: profile.version, enabled: true });
+      const review = f.core.enqueueReview({ requestId: 'review', taskId: task.id, profileId: profile.id,
+        artifactId: artifact.id, workspacePath: snapshot.snapshotPath });
+      f.scheduler.kick();
+      assert.equal(f.core.getRun(review.id).status, 'sending');
+      if (change === 'disable profile') f.core.saveProfile({ ...enabled, expectedVersion: enabled.version, enabled: false });
+      if (change === 'lose capability') available = false;
+      if (change === 'freeze task') f.core.blockTask(task.id, 'Fixture froze the task during verification.');
+      if (change === 'close scheduler') {
+        const closing = f.scheduler.close();
+        assert.equal(f.core.getRun(review.id).status, 'stopped');
+        await closing;
+      }
+      await f.scheduler.idle();
+      assert.equal(submissions, 0);
+      assert.equal(cancellations, 0);
+      assert.equal(f.core.getRun(review.id).status, 'stopped');
+      assert.match(f.core.getRun(review.id).evidence!, /before dispatch/);
+      assert.equal(f.core.snapshot().commands.find(c => c.runId === review.id)?.status, 'cancelled');
+      assert.equal(f.core.snapshot().reviews.length, 0);
+    } finally { await f.cleanup(); }
+  });
+}
+
 test('retrying global stop after artifact capture preserves the review until resume', async () => {
   const f = await fixture();
   let reviews = 0;
