@@ -522,12 +522,25 @@ export class Core {
       const implementation=runs.find(r=>r.role==='implement');
       if(!implementation||implementation.status!=='succeeded'||!task.artifactId)status='blocked';
       else {
-        const reviews=this.store.all<Review>('reviews').filter(r=>r.artifactId===task.artifactId);
-        const complete=task.reviewerIds.every(profileId=>reviews.some(r=>r.profileId===profileId));
-        const failedReview=runs.some(r=>r.role==='review'&&terminal(r.status)&&!reviews.some(review=>review.profileId===r.profileId));
-        const pausedReviewer = task.reviewerIds.some(profileId =>
-          !reviews.some(review => review.profileId === profileId) && !this.getProfile(profileId).enabled);
-        status=complete?'awaiting_acceptance':failedReview || pausedReviewer?'blocked':'running';
+        const reviews = this.store.forTask<Review>('reviews', taskId).filter(review => review.artifactId === task.artifactId);
+        const decided = new Set(reviews.map(review => review.profileId));
+        const missing = task.reviewerIds.filter(profileId => !decided.has(profileId));
+        if (missing.length === 0) {
+          status = 'awaiting_acceptance';
+        } else if (!this.store.reviewInContinuationScope(task.artifactId)) {
+          status = 'blocked';
+          // Recomputing the same checkpoint on startup or profile edits must not repeat the notice.
+          const eventId = `review-decisions:${task.artifactId}:${hash(missing)}`;
+          if (!this.store.eventById(eventId)) {
+            this.log(task, 'task.blocked', 'system',
+              `原有复核执行均已结束，当前成果仍有 ${missing.length} 位指定复核者缺少决定。请在「成果与复核」记录跳过理由，或选择「确认返工」开启新一轮。`,
+              implementation.id, eventId);
+          }
+        } else {
+          const endedWithoutReview = runs.some(run => run.role === 'review' && !decided.has(run.profileId));
+          const disabledReviewer = missing.some(profileId => !this.getProfile(profileId).enabled);
+          status = endedWithoutReview || disabledReviewer ? 'blocked' : 'running';
+        }
       }
     }
     if(status!==task.status)this.bump(task,{status});

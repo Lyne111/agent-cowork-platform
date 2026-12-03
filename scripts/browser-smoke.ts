@@ -7,7 +7,8 @@ import { resolve, join } from 'node:path';
 import { createServer } from 'node:net';
 import { chromium, type Page } from 'playwright';
 import { buildServer } from '../apps/server/src/index.js';
-import { captureArtifact, createTaskWorkspace } from '../packages/workspace/src/index.js';
+import { captureArtifact, createTaskWorkspace, verifyArtifact } from '../packages/workspace/src/index.js';
+import { legacyVerdictFreeze } from '../tests/server/legacy-review-fixture.js';
 
 /** 探测本机已安装的 Chromium / Chrome / Edge 可执行文件，优先使用 CHROMIUM_PATH。 */
 function findBrowserExecutable(): string | undefined {
@@ -197,8 +198,34 @@ try {
   const file = await fileDownload;
   assert.equal(file.suggestedFilename(), 'result.txt');
   assert.equal(await readFile((await file.path())!, 'utf8'), content);
+
+  const legacy = await legacyVerdictFreeze({ core: server.core, dataDir: server.dataDir, projectPath }, { queuedCount: 1 });
+  await server.core.continueArtifact({ taskId: legacy.task.id, artifactId: legacy.artifact.id,
+    expectedVersion: legacy.task.version, requestId: 'browser-continue' }, artifact => verifyArtifact(artifact.path, artifact.hash));
+  await page.getByRole('button', { name: /^任务看板/ }).click();
+  await page.locator('.task-card').filter({ hasText: legacy.task.title }).click();
+  await page.getByRole('tab', { name: /成果与复核/ }).click();
+  const firstReviewer = server.core.getProfile(legacy.reviewRuns[0].profileId);
+  const firstDecision = page.locator('.decision-card').filter({ hasText: firstReviewer.name });
+  await firstDecision.getByRole('button', { name: '记录跳过决定' }).click();
+  await firstDecision.getByLabel('跳过原因').fill('已核对原复核的退出证据');
+  await firstDecision.getByRole('button', { name: '确认跳过这位复核者' }).click();
+  await firstDecision.waitFor({ state: 'hidden' });
+  assert.equal(await page.getByRole('button', { name: '记录跳过决定' }).count(), 1);
+  const rework = page.getByRole('button', { name: '确认返工', exact: true });
+  assert.equal(await rework.count(), 1, 'A remaining reviewer without a run must leave rework available.');
+  await page.reload({ waitUntil: 'domcontentloaded' });
+  await page.getByRole('tab', { name: /活动与讨论/ }).click();
+  await page.locator('.task-brief').getByText('被阻塞', { exact: true }).waitFor();
+  await page.getByText(/1 位.*复核.*跳过.*返工/).waitFor();
+  await rework.click();
+  const reworkForm = page.getByRole('dialog');
+  await reworkForm.getByRole('button', { name: '确认新一轮要求' }).click();
+  await reworkForm.waitFor({ state: 'hidden' });
+  assert.equal(server.core.getTask(legacy.task.id).flow, legacy.task.flow + 1);
+  assert.equal(server.core.getTask(legacy.task.id).status, 'pending');
   assert.deepEqual(errors, [], 'Browser must not report uncaught runtime errors.');
-  console.log('Browser smoke passed: pairing, reload, SSE reconnection, rule export, artifact preview/download, project and task workflows, desktop/mobile layout.');
+  console.log('Browser smoke passed: pairing, reload, SSE reconnection, rule export, artifact preview/download, project and task workflows, continued review decisions and rework, desktop/mobile layout.');
 } catch (error) {
   await mkdir(join(root, 'artifacts'), { recursive: true });
   if (diagnosticPage) await failureScreenshot(diagnosticPage, join(root, 'artifacts/browser-failure.png'));

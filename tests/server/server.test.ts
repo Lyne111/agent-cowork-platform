@@ -9,7 +9,8 @@ import { join } from 'node:path';
 import { buildServer } from '../../apps/server/src/index.js';
 import { Scheduler, type RuntimeAdapter } from '../../apps/server/src/scheduler.js';
 import { Store } from '../../packages/core/src/store.js';
-import { captureArtifact, createTaskWorkspace, verifyArtifact } from '../../packages/workspace/src/index.js';
+import { captureArtifact, verifyArtifact } from '../../packages/workspace/src/index.js';
+import { legacyHandoff, legacyVerdictFreeze } from './legacy-review-fixture.js';
 
 const host = '127.0.0.1:3210';
 const origin = `http://${host}`;
@@ -86,55 +87,6 @@ async function fixture(runtimes?: Parameters<typeof buildServer>[0]['runtimes'],
   const headers = await pairHeaders(server, `127.0.0.1:${port}`);
   const post = (url: string, payload: Record<string, unknown>) => server.app.inject({ method: 'POST', url, headers, payload });
   return { ...server, root, projectPath, headers, post, async cleanup() { await server.app.close(); await removeFixture(root); } };
-}
-
-// Recreate v0.2.0's durable checkpoint after artifact registration, before any review was queued.
-async function legacyHandoff(f: Awaited<ReturnType<typeof fixture>>) {
-  const baseCommit = git(f.projectPath, 'rev-parse', 'HEAD');
-  const project = f.core.addProject({ name: '恢复样本', path: f.projectPath, baseCommit });
-  const task = f.core.createTask({ requestId: 'create', title: '修改说明', projectId: project.id, goal: '交付说明', criteria: '复核',
-    ownerId: 'codex-implementer', reviewerIds: ['harness-reviewer', 'antigravity-checker'] });
-  const workspace = await createTaskWorkspace(project.path, baseCommit, join(f.dataDir, 'workspaces'), 'legacy');
-  const run = f.core.enqueueTask({ requestId: 'start', taskId: task.id, expectedVersion: task.version, workspacePath: workspace.path });
-  assert.equal(f.core.claimNext()?.id, run.id);
-  await writeFile(join(workspace.path, 'result.txt'), 'fixture result');
-  f.core.confirmResult({ runId: run.id, status: 'succeeded', evidence: 'Fixture finished writing.' });
-  const snapshot = await captureArtifact({ workspacePath: workspace.path, baseCommit, artifactRoot: join(f.dataDir, 'artifacts'), artifactId: 'on-disk', runId: run.id });
-  for (const id of task.reviewerIds) {
-    const profile = f.core.getProfile(id);
-    f.core.saveProfile({ ...profile, expectedVersion: profile.version, enabled: false });
-  }
-  const artifact = f.core.addArtifact({ runId: run.id, baseCommit, path: snapshot.path, hash: snapshot.artifactHash,
-    files: snapshot.manifest, diff: await readFile(snapshot.diffPath, 'utf8'), summary: '说明' }, snapshot.snapshotPath);
-  return { task, run, artifact, snapshot };
-}
-
-async function legacyVerdictFreeze(f: Awaited<ReturnType<typeof fixture>>, {
-  stopped = false, queuedCount = 2, detail = '复核执行没有返回有效意见。', source = 'system',
-}: { stopped?: boolean; queuedCount?: number; detail?: string; source?: 'system' | 'agent' } = {}) {
-  const { task, run, artifact, snapshot } = await legacyHandoff(f);
-  for (const profileId of task.reviewerIds) {
-    const profile = f.core.getProfile(profileId);
-    f.core.saveProfile({ ...profile, enabled: true, expectedVersion: profile.version });
-  }
-  const reviewRuns = task.reviewerIds.slice(0, queuedCount).map(profileId =>
-    f.core.enqueueReview({ requestId: `review:${run.id}:${profileId}`, taskId: task.id,
-      profileId, artifactId: artifact.id, workspacePath: snapshot.snapshotPath }));
-  const first = f.core.claimNext()!;
-  if (stopped) f.core.requestStop(task.id);
-  f.core.recordEvent({ id: 'legacy-result', runId: first.id, source: 'tool', type: 'run.succeeded',
-    status: 'succeeded', text: 'Native review ended.', evidence: 'Verified process exit.' });
-  // v0.2.0 blockTask wrote these two rows and left the sibling command alone.
-  const store = new Store(join(f.dataDir, 'workbench.sqlite'));
-  try {
-    store.transaction(() => {
-      const current = f.core.getTask(task.id);
-      store.put('tasks', { ...current, version: current.version + 1, frozen: true, freezeReason: 'error', status: 'blocked' });
-      store.event({ id: 'legacy-block', runId: null, taskId: task.id, projectId: task.projectId, nativeId: null,
-        type: 'task.blocked', source, text: `成果或复核记录保存失败：${detail}`, createdAt: new Date().toISOString() });
-    });
-  } finally { store.close(); }
-  return { task: f.core.getTask(task.id), artifact, snapshot, reviewRuns };
 }
 
 test('continue-artifact verifies the legacy freeze and resumes the original sibling exactly once', async () => {
@@ -249,6 +201,71 @@ test('continue-artifact only resumes existing runs and accepts no user-supplied 
       assert.deepEqual(nextRuns.map(run => run.profileId), [task.ownerId, ...task.reviewerIds]);
       assert.deepEqual(sent, nextRuns.map(run => run.id));
     } finally { await reopened.app.close(); }
+  } finally { await f.cleanup(); }
+});
+
+test('skipping the only executed reviewer leaves the continued artifact blocked across restart and profile edits', async () => {
+  const sent: string[] = [];
+  const runtime: RuntimeAdapter = { supports: () => true, async submit(run) {
+    sent.push(run.id); return { status: 'succeeded', evidence: 'Fixture exit.' };
+  }, async cancel() {} };
+  const runtimes = { 'deepseek-harness': runtime, antigravity: runtime };
+  const f = await fixture(runtimes);
+  try {
+    const { task, artifact, reviewRuns } = await legacyVerdictFreeze(f, { queuedCount: 1 });
+    const original = f.core.snapshot();
+    const url = `/api/tasks/${task.id}`;
+    const continued = await f.post(`${url}/continue-artifact`, {
+      version: task.version, artifactId: artifact.id, requestId: 'continue',
+    });
+    assert.equal(continued.statusCode, 200);
+    const skipped = await f.post(`${url}/skip-review`, {
+      version: continued.json().version, artifactId: artifact.id, profileId: reviewRuns[0].profileId, reason: '已核对退出证据',
+    });
+    assert.equal(skipped.statusCode, 200);
+
+    const blockedSnapshot = async (server: Awaited<ReturnType<typeof buildServer>>, headers: typeof f.headers) => {
+      await server.scheduler.idle();
+      const response = await server.app.inject({ url: '/api/state', headers });
+      assert.equal(response.statusCode, 200);
+      const state = response.json<ReturnType<typeof server.core.snapshot>>();
+      const current = state.tasks.find(item => item.id === task.id)!;
+      assert.equal(current.status, 'blocked');
+      assert.equal(current.frozen, false);
+      assert.equal(current.freezeReason, null);
+      assert.equal(state.stopAll.retryableRuns, 0);
+      assert.deepEqual(state.runs, original.runs);
+      assert.deepEqual(state.commands.filter(c => c.runId), original.commands.filter(c => c.runId));
+      assert.deepEqual(state.reviews.map(r => [r.profileId, r.skipped]), [[reviewRuns[0].profileId, true]]);
+      assert.deepEqual(sent, []);
+      const reasons = state.events.filter(e => e.type === 'task.blocked' && e.source === 'system' && e.runId === artifact.runId);
+      assert.match(reasons.at(-1)?.text ?? '', /1 位.*复核/);
+      assert.match(reasons.at(-1)!.text, /跳过.*返工/);
+      return { current, reasons };
+    };
+    const checkpoint = await blockedSnapshot(f, f.headers);
+    const premature = await f.post(`${url}/accept`, { requestId: 'too-early', version: checkpoint.current.version, artifactId: artifact.id });
+    assert.equal(premature.statusCode, 409);
+    assert.equal(premature.json().code, 'NOT_READY');
+    await f.app.close();
+
+    const server = await buildServer({ dataDir: f.dataDir, probe: async () => [], runtimes });
+    try {
+      const headers = await pairHeaders(server);
+      const post = (route: string, payload: Record<string, unknown>) => server.app.inject({ method: 'POST', url: route, headers, payload });
+      assert.deepEqual(await blockedSnapshot(server, headers), checkpoint);
+      const profile = server.core.getProfile(task.reviewerIds[1]);
+      const edited = await post('/api/profiles', { id: profile.id, expectedVersion: profile.version, role: profile.role,
+        provider: profile.provider, enabled: true, name: '重新命名的复核者' });
+      assert.equal(edited.statusCode, 200);
+      assert.deepEqual(await blockedSnapshot(server, headers), checkpoint);
+      const remaining = await post(`${url}/skip-review`, { version: checkpoint.current.version, artifactId: artifact.id,
+        profileId: profile.id, reason: '人工决定跳过剩余复核' });
+      assert.equal(remaining.statusCode, 200);
+      assert.equal(server.core.getTask(task.id).status, 'awaiting_acceptance');
+      assert.deepEqual(server.core.snapshot().runs, original.runs);
+      assert.deepEqual(sent, []);
+    } finally { await server.app.close(); }
   } finally { await f.cleanup(); }
 });
 
