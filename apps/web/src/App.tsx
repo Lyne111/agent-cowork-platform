@@ -549,16 +549,17 @@ export function App() {
       };
     }
 
+    const successText = typeof success === 'function' ? success(data) : success;
     // 写请求已确认成功，阻止此前已发出的旧读请求应用结果，并单独处理状态刷新
     minReadIdRef.current = nextReadIdRef.current + 1;
     try {
       await refresh();
       setRefreshError('');
-      setNotice(success);
+      setNotice(successText);
       return { ok: true, refreshed: true, data };
     } catch (refreshCaught) {
       const message = refreshCaught instanceof Error ? refreshCaught.message : '刷新最新状态失败';
-      const refreshMessage = `${success}，但刷新最新状态失败（${message}）。请点击「重试刷新」获取最新记录。`;
+      const refreshMessage = `${successText}，但刷新最新状态失败（${message}）。请点击「重试刷新」获取最新记录。`;
       setRefreshError(refreshMessage);
       return { ok: true, refreshed: false, data, refreshError: refreshMessage };
     } finally {
@@ -600,15 +601,8 @@ export function App() {
   }
   const task = page.view === 'task' ? state?.tasks.find((task) => task.id === page.taskId) : undefined;
   const dispatchAvailable = !!state?.connections.some((connection) => connection.dispatchReady);
-  const unfinishedRuns = state
-    ? state.runs.filter((run) => {
-        if (['succeeded', 'failed', 'stopped'].includes(run.status)) return false;
-        const ownerTask = state.tasks.find((item) => item.id === run.taskId);
-        return !ownerTask || ownerTask.status !== 'completed';
-      })
-    : [];
-  const affectedTaskCount = new Set(unfinishedRuns.map((run) => run.taskId)).size;
-  const affectedRunCount = unfinishedRuns.length;
+  // 全局停止的可影响数量由服务端 stopAll 范围统计提供，禁止从 runs 客户端推算
+  const stopAll = state?.stopAll;
   const modalTitle =
     modal?.type === 'project'
       ? '添加本地项目'
@@ -796,26 +790,46 @@ export function App() {
             <div className="alert warning">
               <Icon name="pause" size={18} />
               <span>
-                {affectedRunCount > 0
-                  ? `新任务、复核和重试暂不派发。当前有 ${affectedTaskCount} 个任务共 ${affectedRunCount} 条未结束执行可请求停止；已发送的执行仍需单独确认停止。`
-                  : '新任务、复核和重试暂不派发。当前没有未结束的执行。'}
+                {stopAll
+                  ? stopAll.retryableRuns > 0
+                    ? stopAll.intentActive
+                      ? `新任务、复核和重试暂不派发。停止范围仍包含 ${stopAll.retryableTasks} 个任务共 ${stopAll.retryableRuns} 条未结束执行可再次请求停止（新增复核不受此停止范围影响）。`
+                      : `新任务、复核和重试暂不派发。当前有 ${stopAll.retryableTasks} 个任务共 ${stopAll.retryableRuns} 条未结束执行可请求停止；已发送的执行仍需单独确认停止。`
+                    : stopAll.intentActive
+                      ? '新任务、复核和重试暂不派发。本轮停止范围内的执行已全部处理，新增复核不受先前停止范围影响。'
+                      : '新任务、复核和重试暂不派发。当前没有可停止的活动执行。'
+                  : '新任务、复核和重试暂不派发；如需停止范围内尚未结束的执行，可点击右侧按钮由服务端核对处理。'}
               </span>
               <button
                 className="text-button"
-                disabled={busy || affectedRunCount === 0}
-                title={affectedRunCount === 0 ? '当前没有未结束的执行需要停止' : undefined}
+                disabled={busy || (stopAll ? stopAll.retryableRuns === 0 : false)}
+                title={stopAll && stopAll.retryableRuns === 0 ? '当前停止范围内没有未结束的执行需要停止' : undefined}
                 onClick={() => {
-                  if (
-                    window.confirm(
-                      `向 ${affectedTaskCount} 个活动任务的 ${affectedRunCount} 条未结束执行请求停止？其余没有未结束执行的任务不会被冻结；已有改动保留，未确认结束的工作区继续占用。`,
-                    )
-                  )
-                    void mutate('/api/control/stop-all', {}, '已向活动任务请求停止，结束状态将逐项核对');
+                  const confirmMessage = stopAll
+                    ? `向停止范围内的 ${stopAll.retryableTasks} 个任务共 ${stopAll.retryableRuns} 条未结束执行请求停止？其余未纳入停止范围的复核或没有未结束执行的任务不会被影响；已有改动保留，未确认结束的工作区继续占用。`
+                    : '由服务端核对当前停止范围内的未结束执行并请求停止？已有改动保留，未确认结束的工作区继续占用。';
+                  if (window.confirm(confirmMessage))
+                    void mutate('/api/control/stop-all', {}, (data) => {
+                      const affectedRuns =
+                        typeof data === 'object' &&
+                        data !== null &&
+                        'affectedRuns' in data &&
+                        typeof (data as { affectedRuns?: unknown }).affectedRuns === 'number'
+                          ? (data as { affectedRuns: number }).affectedRuns
+                          : null;
+                      if (affectedRuns === 0) return '当前停止范围内没有尚未结束的执行';
+                      if (affectedRuns !== null) {
+                        return `已对范围内的 ${affectedRuns} 条未结束执行发出停止请求，结束状态将逐项核对`;
+                      }
+                      return '已向停止范围内的任务发出停止请求，结束状态将逐项核对';
+                    });
                 }}
               >
-                {affectedRunCount > 0
-                  ? `请求停止全部（${affectedTaskCount} 个任务 / ${affectedRunCount} 条执行）`
-                  : '请求停止全部（0 项）'}
+                {stopAll
+                  ? stopAll.retryableRuns > 0
+                    ? `请求停止全部（${stopAll.retryableTasks} 个任务 / ${stopAll.retryableRuns} 条执行）`
+                    : '请求停止全部（0 项）'
+                  : '请求停止全部'}
               </button>
             </div>
           )}

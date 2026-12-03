@@ -1,4 +1,4 @@
-import type { Snapshot, Task } from '../../../packages/protocol/src/index.js';
+import type { Run, Snapshot, Task } from '../../../packages/protocol/src/index.js';
 
 export type Connection = {
   id: string;
@@ -15,6 +15,15 @@ export type Connection = {
 export type QueueBlockCode =
   'paused' | 'profile_disabled' | 'provider_unavailable' | 'task_frozen' | 'cancel_requested';
 export type QueueBlock = { code: QueueBlockCode; message: string };
+export type StopAllState = {
+  intentActive: boolean;
+  retryableTasks: number;
+  retryableRuns: number;
+};
+export type StopAllResponse = {
+  groups: Run[][];
+  affectedRuns: number;
+};
 export type WebTask = Task & { continuable?: boolean };
 export type AppState = Omit<Snapshot, 'tasks'> & {
   tasks: WebTask[];
@@ -22,6 +31,7 @@ export type AppState = Omit<Snapshot, 'tasks'> & {
   dataDir: string;
   lastEventSeq?: number;
   queueBlocks?: Record<string, QueueBlock>;
+  stopAll?: StopAllState;
 };
 
 /** 接口返回的结构化错误，保留 HTTP 状态码与业务错误码供界面分支判断。 */

@@ -8,7 +8,11 @@ export type MutateResult =
   | { ok: true; refreshed: false; data: unknown; refreshError: string }
   | { ok: false; outcome: 'rejected' | 'unknown'; error: string; status?: number; code?: string };
 
-export type Mutate = (path: string, body: unknown, success?: string) => Promise<MutateResult>;
+export type Mutate = (
+  path: string,
+  body: unknown,
+  success?: string | ((data: unknown) => string),
+) => Promise<MutateResult>;
 
 /** 锁定进行中的提交意图，并在结果未知时保留同一请求编号供安全重试。 */
 export function useIdempotentIntent() {
