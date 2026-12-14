@@ -2,30 +2,11 @@ import { randomUUID } from 'node:crypto';
 import { basename, dirname, join } from 'node:path';
 import { readFile } from 'node:fs/promises';
 import { dispatchBlock, type Core } from '../../../packages/core/src/index.js';
-import type { Provider, Run, RunRole, Usage } from '../../../packages/protocol/src/index.js';
+import type { Provider, Run, RunRole, RuntimeAdapter } from '../../../packages/protocol/src/index.js';
 import { captureArtifact, createTaskWorkspace, verifyArtifact } from '../../../packages/workspace/src/index.js';
 import { HttpError } from './validation.js';
 
-export interface RuntimeCallbacks {
-  accepted(nativeSessionId?: string, nativeTurnId?: string): void;
-  progress(text: string): void;
-  approval(input: { nativeId: string; kind: string; prompt: string; options: string[] }): Promise<string>;
-  question(input: { nativeId: string; prompt: string }): Promise<string>;
-}
-export interface RuntimeResult {
-  status: 'succeeded' | 'failed' | 'stopped' | 'unverified';
-  evidence: string;
-  summary?: string;
-  usage?: Usage;
-  review?: { verdict: 'pass' | 'changes_requested'; text: string };
-}
-/** Explicit dependency injection for verified runtimes and integration fixtures.
- * There is deliberately no HTTP/configuration switch for an unverified runtime. */
-export interface RuntimeAdapter {
-  supports(role: RunRole): boolean;
-  submit(run: Run, callbacks: RuntimeCallbacks): Promise<RuntimeResult>;
-  cancel(run: Run): Promise<void>;
-}
+export type { RuntimeAdapter, RuntimeCallbacks, RuntimeResult } from '../../../packages/protocol/src/index.js';
 interface WaitingAnswer { resolve(answer: string): void; reject(reason: Error): void; runId: string; promise: Promise<string> }
 
 export class Scheduler {

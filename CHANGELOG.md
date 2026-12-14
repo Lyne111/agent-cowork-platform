@@ -2,6 +2,14 @@
 
 本文档记录 Agent Cowork Platform 的公开版本变更与真实能力边界。
 
+## [Unreleased]
+
+### 新增（分支 `claude/codex-connector`，尚未发布）
+- **Codex 执行连接器**（`packages/adapters/src/codex-runtime.ts`）：通过 `codex app-server --stdio` 执行实现者任务，转发命令与文件审批，支持停止，并在发送任务前拒绝过宽的沙箱或工作目录。**派单能力不变**：`npm start` 与桌面版不注入它，Codex 仍为 `dispatchReady: false`，详见 [docs/compatibility.md](docs/compatibility.md)。
+- `npm run trial:codex`：在终端里用真实 Codex 跑一次最小写文件任务，用于 Windows 实测并保存验证记录。
+- 工具版本提示：本机 CLI 版本与已记录的验证版本不同时，`doctor` 与运行事件会说明之前的验证结果不能直接沿用。
+- `RuntimeAdapter` 等运行时接口移到 `packages/protocol`，服务端仍导出同名类型。
+
 ## [0.2.1] - 2026-12-03
 
 整理与加固版本：合并 v0.2.0 之后的界面改进分支与后端修复分支，并修复交叉审查发现的问题。**不改变派单能力**：Codex、Antigravity、DeepSeek Harness 仍为 `dispatchReady: false`。

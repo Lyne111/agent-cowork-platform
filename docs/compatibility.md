@@ -37,6 +37,34 @@
 
 `item/permissions/requestApproval` 与普通命令审批结构不同；未知 server request 返回明确错误。JSON-RPC 请求 id 用于本连接关联，不能视作跨重启的幂等编号。
 
+## Codex 执行连接器（分支 `claude/codex-connector`，待 Windows 实测）
+
+`packages/adapters/src/codex-runtime.ts` 实现了 `RuntimeAdapter` 的 Codex 版本，通过 `codex app-server --stdio` 执行实现者任务。**它不改变派单开关：`npm start` 与桌面版都不注入它，三家仍为 `dispatchReady: false`。** 只有可信代码通过 `buildServer({ runtimes: { codex } })` 注入时才会使用，目前只有自动测试和 `npm run trial:codex` 验证模式这样做。
+
+| 环节 | 行为 |
+| --- | --- |
+| 启动 | 以原生可执行文件启动（拒绝 `.cmd/.bat`），工作目录为工作台的隔离 Git 工作区；找不到 CLI 时执行记为失败，且未发送任何任务 |
+| 版本 | 从 `initialize` 的 `userAgent` 读取 CLI 版本；与已记录的验证版本不同时在运行事件中提示，`doctor` 也会提示 |
+| 线程 | `thread/start` 只传 `cwd`（和可选 `model`），不放宽 Codex 自己的沙箱与审批设置 |
+| 权限核对 | 发送任务前核对 Codex 回报的生效设置：工作目录必须是隔离工作区；`danger-full-access`、可写目录超出工作区或未知沙箱一律拒绝执行 |
+| 审批 | 命令审批与文件审批转为工作台审批（允许 / 拒绝 / 拒绝并停止本轮），未知回答按拒绝处理；其他原生请求（权限扩展、提问等）明确拒绝 |
+| 停止 | 发送一次 `turn/interrupt`，收到 Codex 的 `interrupted` 结束通知后才记为已停止 |
+| 结果与证据 | 按原生终态映射成功/失败/已停止；连接中断记为待核实、不重试。证据记录版本、线程、轮次、生效沙箱与审批策略；用量取 `thread/tokenUsage/updated`，标为不完整 |
+
+已完成的检查（2026-12-14，Linux）：
+- 自动测试使用模拟 `codex app-server`，覆盖成功写文件、拒绝、取消、停止、危险沙箱/目录外可写/工作目录不符时不发送、只读沙箱、失败轮次、拒收、进程崩溃、未支持的请求、版本提示，以及经由服务端接口的完整审批、成果与停止流程。
+- 用真实 `codex-cli 0.170.0` 与 `0.177.4` 二进制（未登录、无法调用模型）确认：`initialize → thread/start → turn/start` 被接受，生效设置为只读沙箱 + `on-request` 审批，`turn/interrupt` 后收到 `interrupted` 并记为已停止；`0.177.4` 触发版本提示。两个版本生成的协议类型在所用字段上一致。
+
+未确认：真实模型完成写任务、真实审批往返、Windows 上的全部行为。完成下方第 3、4、6 步并保存 `trial:codex` 输出的验证记录后，才能更新本页矩阵与 `testedVersions`。
+
+### 用验证模式实测（Windows）
+
+1. 准备一个可丢弃的测试项目：新建空目录，`git init`，放一个文件并提交。
+2. 在本仓库运行 `npm.cmd run trial:codex -- --project <测试项目目录>`（可加 `--model <模型>`）。它使用独立的临时数据目录，只在本次进程中注入 Codex。
+3. 确认后输入 `y`。Codex 请求写文件时，终端会列出选项：输入 `1` 允许、`2` 拒绝、`3` 拒绝并停止本轮。
+4. 再运行一次，在 Codex 工作时按一次 Ctrl+C，确认结果为“已停止”。
+5. 每次结束都会打印验证记录（`codex-trial-report.json`）的位置，其中含状态、证据、用量与审批决定。测试项目本身不会被修改。
+
 ## Windows 本地核对步骤
 
 在自行选择的项目目录中执行以下步骤，用于补齐 Windows 兼容性验证：

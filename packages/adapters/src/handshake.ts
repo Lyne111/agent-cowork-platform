@@ -29,6 +29,12 @@ export interface HandshakeProbeResult<T = unknown> {
  * Does not create a thread, start a turn, or override permission policy.
  */
 export async function initializeCodex(transport: StdioJsonRpcTransport): Promise<CodexHandshake> {
+  return (await initializeCodexDetailed(transport)).handshake;
+}
+
+/** Same initialize exchange, also returning the CLI version that `userAgent` reports
+ * (for example `agent-cowork-platform/0.170.0 (Windows ...)`), or null when absent. */
+export async function initializeCodexDetailed(transport: StdioJsonRpcTransport): Promise<{ handshake: CodexHandshake; cliVersion: string | null }> {
   const response = await transport.request<Record<string, unknown>>('initialize', {
     clientInfo: CLIENT_INFO,
     capabilities: { experimentalApi: false, requestAttestation: false },
@@ -37,7 +43,12 @@ export async function initializeCodex(transport: StdioJsonRpcTransport): Promise
     throw new Error('Unexpected Codex initialize response; current protocol version is unverified.');
   }
   await transport.notify('initialized');
-  return { protocolInitialized: true, platformFamily: response.platformFamily, platformOs: response.platformOs };
+  const match = typeof response.userAgent === 'string'
+    ? response.userAgent.match(/^[^/\s]+\/(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)(?:\s|$)/) : null;
+  return {
+    handshake: { protocolInitialized: true, platformFamily: response.platformFamily, platformOs: response.platformOs },
+    cliVersion: match?.[1] ?? null,
+  };
 }
 
 /** Read-only ACP initialize probe checked against Antigravity CLI 1.5.18 (`agy acp --stdio`).

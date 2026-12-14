@@ -24,7 +24,8 @@
     "desktop:dev": "node scripts/build-desktop.mjs && electron apps/desktop/dist/main.mjs",
     "desktop:pack": "node scripts/build-desktop.mjs && electron-builder --win dir --config electron-builder.yml",
     "desktop:checksums": "node scripts/desktop-checksums.mjs",
-    "desktop:dist": "node scripts/build-desktop.mjs && electron-builder --win --config electron-builder.yml && npm run desktop:checksums"
+    "desktop:dist": "node scripts/build-desktop.mjs && electron-builder --win --config electron-builder.yml && npm run desktop:checksums",
+    "trial:codex": "tsx scripts/codex-trial.ts"
   },
   "dependencies": {
     "@fastify/static": "10.1.10",

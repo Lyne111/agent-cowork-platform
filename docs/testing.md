@@ -9,6 +9,11 @@
 - 在 Chromium 156 中验证首次配对、同标签刷新、事件流重连、规则导出、成果预览与下载。另用同一标签页跨服务重启验证重新配对。在交互终端下实测 `npm start` 与 `npm run dev` 首次发码和回车换码。
 - 桌面测试使用 Electron 45.5.0，打开工作台、暂停派单并刷新，然后关闭应用、占用首选端口并重开，验证备用端口自动配对且暂停状态已保存。在 Linux 虚拟显示器和 GitHub 托管的 Windows 环境运行。[分支 CI 记录](https://github.com/Lyne111/agent-cowork-platform/actions?query=branch%3Agpt-backend-20261129)
 
+## Codex 连接器分支验证
+
+- 在 Linux、Node.js 24.22.1 上运行 `npm run build` 和 `npm test`。新增 18 项测试使用模拟 `codex app-server`（`tests/adapters/fixtures/fake-codex-app-server.mjs`），覆盖连接器本身与经由服务端接口的审批、成果和停止流程，不调用付费模型。
+- 另用真实 `codex-cli 0.170.0`、`0.177.4` 二进制确认会话建立与停止，结果记录在 [compatibility.md](compatibility.md)。真实写任务与 Windows 行为需按该页“用验证模式实测”完成。
+
 ## 环境与验证状态总览
 
 | 环境 / 检查项 | 当前状态 | 证据范围与说明 |

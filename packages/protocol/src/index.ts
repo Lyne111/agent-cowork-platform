@@ -21,3 +21,25 @@ export interface Question { id: string; runId: string; taskId: string; projectId
 export interface Acceptance { id: string; taskId: string; artifactId: string; decision: 'accepted'; comment: string; createdAt: string }
 export interface Snapshot { projects: Project[]; profiles: RoleProfile[]; rules: RuleRevision[]; tasks: Task[]; runs: Run[]; commands: Command[]; events: Event[]; artifacts: Artifact[]; reviews: Review[]; approvals: Approval[]; questions: Question[]; acceptances: Acceptance[]; paused: boolean }
 export interface RunEventInput { id: string; runId: string; type: string; source: Source; text: string; status?: RunStatus; nativeId?: string; nativeSessionId?: string; nativeTurnId?: string; evidence?: string; usage?: Usage }
+
+/** Callbacks a native runtime uses to report one execution back to the scheduler. */
+export interface RuntimeCallbacks {
+  accepted(nativeSessionId?: string, nativeTurnId?: string): void;
+  progress(text: string): void;
+  approval(input: { nativeId: string; kind: string; prompt: string; options: string[] }): Promise<string>;
+  question(input: { nativeId: string; prompt: string }): Promise<string>;
+}
+export interface RuntimeResult {
+  status: 'succeeded' | 'failed' | 'stopped' | 'unverified';
+  evidence: string;
+  summary?: string;
+  usage?: Usage;
+  review?: { verdict: 'pass' | 'changes_requested'; text: string };
+}
+/** Explicit dependency injection for verified runtimes and integration fixtures.
+ * There is deliberately no HTTP/configuration switch for an unverified runtime. */
+export interface RuntimeAdapter {
+  supports(role: RunRole): boolean;
+  submit(run: Run, callbacks: RuntimeCallbacks): Promise<RuntimeResult>;
+  cancel(run: Run): Promise<void>;
+}

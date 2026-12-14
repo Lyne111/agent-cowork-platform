@@ -22,6 +22,10 @@ export interface ProviderProbe {
   checkedAt: string;
   /** Installation or a handshake alone never authorizes a real task. */
   dispatchReady: false;
+  /** Versions with compatibility records in docs/compatibility.md. */
+  testedVersions: readonly string[];
+  /** null when the version is unknown; false when the tool reports a version that was never tested. */
+  versionTested: boolean | null;
   capabilities: Record<CapabilityName, Capability>;
   issues: string[];
 }
@@ -30,6 +34,25 @@ export const providers: ReadonlyArray<{ id: ProviderId; name: string; command: s
   { id: 'antigravity', name: 'Antigravity', command: 'agy' },
   { id: 'deepseek-harness', name: 'DeepSeek Harness', command: 'dsh' },
 ];
+
+/** Tool versions with compatibility records in docs/compatibility.md. Tools can update
+ * themselves, so a different version must be re-verified before earlier results apply. */
+export const testedVersions: Readonly<Record<ProviderId, readonly string[]>> = {
+  codex: ['0.167.0-alpha.4', '0.170.0'],
+  antigravity: ['1.5.18'],
+  'deepseek-harness': [],
+};
+
+/** Plain-language warning when a reported version has no compatibility record, else null. */
+export function versionWarning(id: ProviderId, version: string | null): string | null {
+  if (!version) return null;
+  const tested = testedVersions[id];
+  if (tested.includes(version)) return null;
+  const name = providers.find(provider => provider.id === id)?.name ?? id;
+  return tested.length
+    ? `${name} 当前版本 ${version} 与已记录兼容性验证的版本（${tested.join('、')}）不同；工具可能已自动更新，之前的验证结果不能直接沿用。`
+    : `${name} 版本 ${version} 尚无兼容性验证记录。`;
+}
 
 const isWindowsScript = (filePath: string) => process.platform === 'win32' && /\.(cmd|bat)$/i.test(filePath);
 
@@ -79,7 +102,7 @@ export async function probeProvider(
   const result: ProviderProbe = {
     ...definition, command, installed: false, version: null,
     platform: process.platform, checkedAt: new Date().toISOString(),
-    dispatchReady: false, capabilities, issues: [],
+    dispatchReady: false, testedVersions: testedVersions[id], versionTested: null, capabilities, issues: [],
   };
   const { executable, shadowedScripts } = await resolveExecutableDetailed(command);
   if (!executable) {
@@ -110,6 +133,9 @@ export async function probeProvider(
     });
   });
   result.version = version.version;
+  const mismatch = versionWarning(id, version.version);
+  result.versionTested = version.version ? mismatch === null : null;
+  if (mismatch) result.issues.unshift(mismatch);
   capabilities.installation = { state: 'supported', detail: version.version ? `发现工具，报告版本 ${version.version}。` : '发现可执行文件，版本未确认。' };
   if (shadowedScripts.length > 0) {
     result.issues.push(`已跳过 PATH 中靠前的脚本封装（${shadowedScripts[0]}），改用原生可执行文件。`);
