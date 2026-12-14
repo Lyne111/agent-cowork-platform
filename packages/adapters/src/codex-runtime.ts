@@ -77,6 +77,7 @@ export function buildCodexPrompt(run: Run): string {
 
 class CodexSession {
   private transport?: StdioJsonRpcTransport;
+  private exited: Promise<void> = Promise.resolve();
   private threadId: string | null = null;
   private turnId: string | null = null;
   private cliVersion: string | null = null;
@@ -118,6 +119,7 @@ class CodexSession {
       return this.notSubmitted(error instanceof Error ? error.message : '无法启动 Codex。');
     }
     const transport = this.transport;
+    this.exited = new Promise<void>(resolve => transport.once('exit', () => resolve()));
     transport.on('notification', (message: RpcNotification) => this.onNotification(message));
     transport.on('request', (message: RpcRequest) => { void this.onRequest(message); });
     transport.on('transportFailure', (error: JsonRpcFailure) => this.settle?.reject(error));
@@ -331,7 +333,18 @@ class CodexSession {
     return this.interruptSent;
   }
 
-  close(): void { this.transport?.close(); }
+  /**
+   * Stops the Codex process and waits briefly for it to exit, so the workspace is no longer
+   * in use (Windows keeps a running process's working folder locked) before the scheduler
+   * captures or removes it. Waiting is bounded; the transport force-stops a stuck process.
+   */
+  async close(waitMs = 5_000): Promise<void> {
+    if (!this.transport) return;
+    this.transport.close();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([this.exited, new Promise<void>(resolve => { timer = setTimeout(resolve, waitMs); })]);
+    if (timer) clearTimeout(timer);
+  }
 }
 
 export class CodexRuntime implements RuntimeAdapter {
@@ -347,7 +360,7 @@ export class CodexRuntime implements RuntimeAdapter {
     const session = new CodexSession(run, callbacks, this.options);
     this.sessions.set(run.id, session);
     try { return await session.execute(); }
-    finally { this.sessions.delete(run.id); session.close(); }
+    finally { this.sessions.delete(run.id); await session.close(); }
   }
 
   async cancel(run: Run): Promise<void> {

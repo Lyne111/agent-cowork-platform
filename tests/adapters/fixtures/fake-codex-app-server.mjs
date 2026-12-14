@@ -62,6 +62,8 @@ function startTurn() {
 }
 
 const input = createInterface({ input: process.stdin });
+// Exit as soon as the client closes stdin, like the real app-server, so test folders are released quickly.
+input.on('close', () => process.exit(0));
 input.on('line', line => {
   const message = JSON.parse(line);
   if (log) appendFileSync(log, JSON.stringify(message) + '\n');

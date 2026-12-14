@@ -29,7 +29,7 @@ function makeRun(workspacePath: string, overrides: Partial<Run> = {}): Run {
 
 async function setup(t: { after(fn: () => Promise<void>): void }, scenario: string, extraEnv: Record<string, string> = {}) {
   const dir = await realpath(await mkdtemp(join(tmpdir(), 'acw-codex-')));
-  t.after(() => rm(dir, { recursive: true, force: true }));
+  t.after(() => rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }));
   const logPath = join(dir, 'received.log');
   const runtime = new CodexRuntime({
     launch: { executable: process.execPath, args: [fakeCodex] },

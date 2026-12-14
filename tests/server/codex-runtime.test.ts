@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdtemp, mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -13,6 +13,19 @@ import { CODEX_APPROVAL_OPTIONS, CodexRuntime } from '../../packages/adapters/sr
 const fakeCodex = fileURLToPath(new URL('../adapters/fixtures/fake-codex-app-server.mjs', import.meta.url));
 const git = (cwd: string, ...args: string[]) => execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
 const host = '127.0.0.1:3210';
+// Saved artifacts are read-only on purpose; unlock them so the temporary folder can be removed (non-root CI).
+async function removeFixture(root: string) {
+  async function unlock(target: string) {
+    await chmod(target, 0o700).catch(() => undefined);
+    for (const entry of await readdir(target, { withFileTypes: true }).catch(() => [])) {
+      const full = join(target, entry.name);
+      if (entry.isDirectory()) await unlock(full);
+      else await chmod(full, 0o600).catch(() => undefined);
+    }
+  }
+  await unlock(root);
+  await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+}
 
 async function workbench(scenario: string) {
   const root = await mkdtemp(join(tmpdir(), 'acw-codex-http-'));
@@ -35,7 +48,7 @@ async function workbench(scenario: string) {
   const profile = await post('/api/profiles', { name: 'Codex 实现者', role: 'implementer', provider: 'codex', instructions: '' });
   const task = await post('/api/tasks', { requestId: 'task-1', projectId: project.id, title: '新建文件', goal: '新建 hello.txt', criteria: '内容为 hello', ownerId: profile.id, reviewerIds: [] });
   const until = async (check: () => boolean) => { for (let i = 0; i < 400 && !check(); i++) await new Promise(resolve => setTimeout(resolve, 10)); assert.ok(check()); };
-  return { server, post, task, until, async cleanup() { await server.app.close(); await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); } };
+  return { server, post, task, until, async cleanup() { await server.app.close(); await removeFixture(root); } };
 }
 
 test('a Codex run started from the workbench waits for the user approval and saves a verified artifact', async () => {
@@ -78,5 +91,5 @@ test('without an injected runtime the normal workbench still refuses to dispatch
   try {
     assert.equal(server.scheduler.supports('codex', 'implement'), false);
     assert.throws(() => server.scheduler.ensureAvailable('codex', 'implement'), /PROVIDER_UNVERIFIED|尚未完成真实兼容性验证/);
-  } finally { await server.app.close(); await rm(root, { recursive: true, force: true }); }
+  } finally { await server.app.close(); await removeFixture(root); }
 });
