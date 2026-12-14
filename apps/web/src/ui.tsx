@@ -34,6 +34,7 @@ export const providerLabels: Record<string, string> = {
   codex: 'Codex',
   antigravity: 'Antigravity',
   'deepseek-harness': 'DeepSeek Harness',
+  opencode: 'OpenCode',
 };
 export const roleLabels: Record<string, string> = {
   implementer: '实现者',

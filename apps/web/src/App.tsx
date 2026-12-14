@@ -168,7 +168,13 @@ function ConnectionCard({ connection }: { connection: Connection }) {
     <article className="connection-card">
       <div className="row-between">
         <div className={`provider-mark provider-${connection.id}`}>
-          {connection.id === 'codex' ? 'C' : connection.id === 'antigravity' ? 'A' : 'D'}
+          {connection.id === 'codex'
+            ? 'C'
+            : connection.id === 'antigravity'
+              ? 'A'
+              : connection.id === 'opencode'
+                ? 'O'
+                : 'D'}
         </div>
         <span className={`pill ${connection.dispatchReady ? 'teal' : connection.installed ? 'amber' : ''}`}>
           {title}

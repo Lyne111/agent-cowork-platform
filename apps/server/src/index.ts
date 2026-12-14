@@ -96,7 +96,7 @@ export async function buildServer(options: ServerOptions) {
       requestId: key,
       id: optionalText(body.id, '员工编号', 120), name: text(body.name, '员工名称', 120),
       role: choice(body.role, '职责', ['implementer', 'reviewer', 'acceptance'] as const),
-      provider: choice(body.provider, '工具', ['codex', 'antigravity', 'deepseek-harness'] as const),
+      provider: choice(body.provider, '工具', ['codex', 'antigravity', 'deepseek-harness', 'opencode'] as const),
       model: body.model == null || body.model === '' ? undefined : text(body.model, '模型', 200),
       instructions: body.instructions === '' ? '' : optionalText(body.instructions, '职责说明'),
       enabled: body.enabled === undefined ? undefined : bool(body.enabled, '启用状态'),

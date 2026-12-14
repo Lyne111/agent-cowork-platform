@@ -58,7 +58,7 @@ test('a Codex run started from the workbench waits for the user approval and sav
     await w.until(() => w.server.core.snapshot().approvals.some(item => item.status === 'pending'));
     const approval = w.server.core.snapshot().approvals[0];
     assert.equal(approval.kind, 'codex.fileChange');
-    assert.equal(w.server.core.getRun(run.id).nativeTurnId, '01a272cf-029c-71a3-94f8-5b6b030de6f5');
+    await w.until(() => w.server.core.getRun(run.id).nativeTurnId === '01a272cf-029c-71a3-94f8-5b6b030de6f5');
     await w.post(`/api/approvals/${approval.id}/respond`, { answer: CODEX_APPROVAL_OPTIONS.accept });
     await w.until(() => w.server.core.snapshot().artifacts.length === 1);
     await w.server.scheduler.idle();

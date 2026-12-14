@@ -12,7 +12,7 @@ const now = () => new Date().toISOString();
 const id = () => randomUUID();
 const reviewExitId = (runId: string) => `review-exit:${runId}`;
 const missingVerdictId = (runId: string) => `review-missing:${runId}`;
-const providers: Provider[] = ['codex','antigravity','deepseek-harness'];
+const providers: Provider[] = ['codex','antigravity','deepseek-harness','opencode'];
 type ContinueArtifactInput = { requestId: string; taskId: string; expectedVersion: number; artifactId: string };
 type VerifiedArtifact = { runId: string; baseCommit: string; artifactHash: string };
 type ReviewOpinion = Pick<Review, 'verdict' | 'text'>;

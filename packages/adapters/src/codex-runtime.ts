@@ -57,8 +57,8 @@ async function real(path: string): Promise<string> {
   try { return await realpath(path); } catch { return path; }
 }
 
-/** The text sent to Codex for one implementation run, built only from the run's frozen context. */
-export function buildCodexPrompt(run: Run): string {
+/** The text sent to a tool for one implementation run, built only from the run's frozen context. */
+export function buildImplementPrompt(run: Run): string {
   const { context } = run;
   const parts = [
     `你是 Agent Cowork 工作台指派的实现者（${context.profile.name}）。`,
@@ -74,6 +74,8 @@ export function buildCodexPrompt(run: Run): string {
   parts.push('', '完成后用几句话说明：做了什么、改了哪些文件、还有什么没有完成。');
   return parts.join('\n');
 }
+/** Same prompt, kept under its original name. */
+export const buildCodexPrompt = buildImplementPrompt;
 
 class CodexSession {
   private transport?: StdioJsonRpcTransport;

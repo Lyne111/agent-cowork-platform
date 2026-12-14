@@ -1,4 +1,4 @@
-export type Provider = 'codex' | 'antigravity' | 'deepseek-harness';
+export type Provider = 'codex' | 'antigravity' | 'deepseek-harness' | 'opencode';
 export type ProfileRole = 'implementer' | 'reviewer' | 'acceptance';
 export type TaskStatus = 'pending' | 'running' | 'blocked' | 'awaiting_acceptance' | 'completed' | 'cancelled';
 export type RunStatus = 'queued' | 'sending' | 'accepted' | 'running' | 'waiting_user' | 'stopping' | 'succeeded' | 'failed' | 'stopped' | 'unverified';

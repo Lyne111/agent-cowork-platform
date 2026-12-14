@@ -3,7 +3,7 @@ import { access, realpath, stat } from 'node:fs/promises';
 import { constants } from 'node:fs';
 import { delimiter, extname, isAbsolute, join } from 'node:path';
 
-export type ProviderId = 'codex' | 'antigravity' | 'deepseek-harness';
+export type ProviderId = 'codex' | 'antigravity' | 'deepseek-harness' | 'opencode';
 export type CapabilityState = 'supported' | 'unsupported' | 'unverified';
 export const capabilityNames = [
   'installation', 'protocol', 'authentication', 'createSession', 'submit',
@@ -33,6 +33,7 @@ export const providers: ReadonlyArray<{ id: ProviderId; name: string; command: s
   { id: 'codex', name: 'Codex', command: 'codex' },
   { id: 'antigravity', name: 'Antigravity', command: 'agy' },
   { id: 'deepseek-harness', name: 'DeepSeek Harness', command: 'dsh' },
+  { id: 'opencode', name: 'OpenCode', command: 'opencode' },
 ];
 
 /** Tool versions with compatibility records in docs/compatibility.md. Tools can update
@@ -41,6 +42,7 @@ export const testedVersions: Readonly<Record<ProviderId, readonly string[]>> = {
   codex: ['0.167.0-alpha.4', '0.170.0'],
   antigravity: ['1.5.18'],
   'deepseek-harness': [],
+  opencode: ['1.19.6'],
 };
 
 /** Plain-language warning when a reported version has no compatibility record, else null. */

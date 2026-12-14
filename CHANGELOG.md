@@ -10,6 +10,11 @@
 - 工具版本提示：本机 CLI 版本与已记录的验证版本不同时，`doctor` 与运行事件会说明之前的验证结果不能直接沿用。
 - `RuntimeAdapter` 等运行时接口移到 `packages/protocol`，服务端仍导出同名类型。
 
+### 新增（分支 `claude/opencode-connector`，基于上面的 Codex 分支，尚未发布）
+- **OpenCode 执行连接器**（`packages/adapters/src/opencode-runtime.ts`）：通过 `opencode acp` 执行实现者任务。运行时加入一个只会更严格的专用代理 `agent-cowork`（编辑与命令每步询问，离开工作区与子代理被拒绝，保留用户原有拒绝规则），并在发送任务前用 OpenCode 自己的输出核对实际生效的权限。转发审批（从不选“始终允许”），支持停止。**派单能力不变**：OpenCode 为 `dispatchReady: false`，详见 [docs/compatibility.md](docs/compatibility.md)。
+- 工作台的工具选项与 `doctor` 探测加入 OpenCode。
+- `npm run trial:opencode`：在终端里用真实 OpenCode 跑一次最小写文件任务。两个验证命令合并为 `scripts/runtime-trial.ts`，并新增 `--command` 参数用于指定原生程序路径。
+
 ## [0.2.1] - 2026-12-03
 
 整理与加固版本：合并 v0.2.0 之后的界面改进分支与后端修复分支，并修复交叉审查发现的问题。**不改变派单能力**：Codex、Antigravity、DeepSeek Harness 仍为 `dispatchReady: false`。

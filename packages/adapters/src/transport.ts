@@ -7,7 +7,8 @@ export type DeliveryState = 'not_sent' | 'unknown' | 'rejected';
 export interface RpcRequest { jsonrpc?: '2.0'; id: RpcId; method: string; params?: unknown }
 export interface RpcNotification { jsonrpc?: '2.0'; method: string; params?: unknown }
 export class JsonRpcFailure extends Error {
-  constructor(message: string, public readonly delivery: DeliveryState, public readonly code?: number | string) {
+  /** providerMessage: the tool's own error text from a JSON-RPC error response, clipped; never raw logs. */
+  constructor(message: string, public readonly delivery: DeliveryState, public readonly code?: number | string, public readonly providerMessage?: string) {
     super(message); this.name = 'JsonRpcFailure';
   }
 }
@@ -178,10 +179,11 @@ export class StdioJsonRpcTransport extends EventEmitter {
       if (!pending) continue; // Late response or duplicate; never creates a new execution.
       this.pending.delete(message.id); clearTimeout(pending.timeout);
       if ('error' in message && !('result' in message)) {
-        const error = message.error as { code?: unknown } | null;
+        const error = message.error as { code?: unknown; message?: unknown } | null;
         const code = typeof error?.code === 'number' ? error.code : 'RPC_ERROR';
         const delivery = typeof code === 'number' && [-32700, -32600, -32601, -32602].includes(code) ? 'rejected' : 'unknown';
-        pending.reject(new JsonRpcFailure('Provider returned a protocol error; reconcile before retrying.', delivery, code));
+        const text = typeof error?.message === 'string' ? error.message.slice(0, 500) : undefined;
+        pending.reject(new JsonRpcFailure('Provider returned a protocol error; reconcile before retrying.', delivery, code, text));
       } else if ('result' in message && !('error' in message)) pending.resolve(message.result);
       else { pending.reject(new JsonRpcFailure('Invalid provider response.', 'unknown', 'PROTOCOL_ERROR')); this.protocolFailure(); return; }
     }
